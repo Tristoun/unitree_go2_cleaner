@@ -50,7 +50,15 @@ class SpeedLadder(Node):
             "vx_steps",
             [0.05, 0.08, 0.10, 0.12, 0.15, 0.18, 0.20, 0.25, 0.30, 0.35],
         )
-        self.declare_parameter("test_vy", False)
+        # paliers |vy| (m/s) — Go2 ignore souvent le crab trop bas
+        self.declare_parameter(
+            "vy_steps",
+            [0.08, 0.10, 0.12, 0.15, 0.18, 0.20, 0.22, 0.25, 0.28, 0.30, 0.35],
+        )
+        self.declare_parameter("test_vx", False)
+        self.declare_parameter("test_vy", True)
+        # signe crab : +1 = gauche ROS, -1 = droite
+        self.declare_parameter("vy_sign", 1.0)
 
         self.odom_topic = str(self.get_parameter("odom_topic").value)
         self.step_sec = float(self.get_parameter("step_sec").value)
@@ -58,7 +66,11 @@ class SpeedLadder(Node):
         self.min_progress = float(self.get_parameter("min_progress_m").value)
         raw = self.get_parameter("vx_steps").value
         self.vx_steps = [float(x) for x in raw]
+        raw_y = self.get_parameter("vy_steps").value
+        self.vy_steps = [float(x) for x in raw_y]
+        self.test_vx = bool(self.get_parameter("test_vx").value)
         self.test_vy = bool(self.get_parameter("test_vy").value)
+        self.vy_sign = float(self.get_parameter("vy_sign").value)
 
         self.sport_pub = self.create_publisher(Request, "/api/sport/request", 10)
         self.cmd_pub = self.create_publisher(Twist, "/go2/approach_cmd_vel", 10)
@@ -106,23 +118,25 @@ class SpeedLadder(Node):
         while rclpy.ok() and time.monotonic() - t0 < seconds:
             rclpy.spin_once(self, timeout_sec=0.05)
 
-    def run_axis(self, axis="x"):
+    def run_axis(self, axis="x", steps=None, sign=1.0):
         """Return first speed that moves >= min_progress_m, or None."""
         found = None
-        for speed in self.vx_steps:
+        steps = list(steps if steps is not None else self.vx_steps)
+        for speed in steps:
+            cmd = float(sign) * float(speed)
             if not self.wait_odom():
                 self.status("ladder_fail no_odom")
                 return None
             x0, y0, _ = self.odom
-            self.status("ladder_%s=%.2f start" % (axis, speed))
+            self.status("ladder_%s=%.2f start" % (axis, cmd))
             t_end = time.monotonic() + self.step_sec
             while rclpy.ok() and time.monotonic() < t_end:
                 if axis == "x":
-                    self.send("move", {"x": float(speed), "y": 0.0, "z": 0.0})
-                    self.publish_cmd(speed, 0.0, 0.0)
+                    self.send("move", {"x": float(cmd), "y": 0.0, "z": 0.0})
+                    self.publish_cmd(cmd, 0.0, 0.0)
                 else:
-                    self.send("move", {"x": 0.0, "y": float(speed), "z": 0.0})
-                    self.publish_cmd(0.0, speed, 0.0)
+                    self.send("move", {"x": 0.0, "y": float(cmd), "z": 0.0})
+                    self.publish_cmd(0.0, cmd, 0.0)
                 rclpy.spin_once(self, timeout_sec=0.05)
             self.send("stop_move")
             self.publish_cmd(0.0, 0.0, 0.0)
@@ -130,15 +144,18 @@ class SpeedLadder(Node):
             if self.odom is None:
                 continue
             x1, y1, _ = self.odom
-            prog = math.hypot(x1 - x0, y1 - y0)
+            # Pour Y, mesurer le déplacement sur l'axe demandé (signe inclus).
+            if axis == "x":
+                prog = abs(x1 - x0)
+            else:
+                prog = abs(y1 - y0)
             moved = prog >= self.min_progress
             self.status(
                 "ladder_%s=%.2f progress=%.3fm %s"
-                % (axis, speed, prog, "OK" if moved else "no_move")
+                % (axis, cmd, prog, "OK" if moved else "no_move")
             )
             if moved and found is None:
-                found = speed
-                # continue a bit to show higher steps still work, but record first
+                found = abs(cmd)
         return found
 
     def run(self):
@@ -151,16 +168,33 @@ class SpeedLadder(Node):
             self.status("ladder_fail no_odom")
             return
 
-        min_vx = self.run_axis("x")
+        min_vx = None
+        if self.test_vx:
+            min_vx = self.run_axis("x", steps=self.vx_steps, sign=1.0)
+
         min_vy = None
         if self.test_vy:
-            min_vy = self.run_axis("y")
+            # Test les deux sens : gauche (+) puis droite (−) — garde le max des mins.
+            min_pos = self.run_axis("y", steps=self.vy_steps, sign=abs(self.vy_sign) or 1.0)
+            min_neg = self.run_axis(
+                "y", steps=self.vy_steps, sign=-(abs(self.vy_sign) or 1.0)
+            )
+            cands = [v for v in (min_pos, min_neg) if v is not None]
+            min_vy = max(cands) if cands else None
+            self.status(
+                "ladder_vy_sides pos=%s neg=%s → min_vy=%s"
+                % (
+                    ("%.2f" % min_pos) if min_pos is not None else "none",
+                    ("%.2f" % min_neg) if min_neg is not None else "none",
+                    ("%.2f" % min_vy) if min_vy is not None else "none",
+                )
+            )
 
         self.send("stop_move")
         self.publish_cmd(0.0, 0.0, 0.0)
         msg = "ladder_done min_vx=%s min_vy=%s" % (
-            ("%.2f" % min_vx) if min_vx is not None else "none",
-            ("%.2f" % min_vy) if min_vy is not None else "n/a",
+            ("%.2f" % min_vx) if min_vx is not None else "n/a",
+            ("%.2f" % min_vy) if min_vy is not None else "none",
         )
         self.status(msg)
         print(msg, flush=True)

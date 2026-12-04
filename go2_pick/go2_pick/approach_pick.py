@@ -88,19 +88,21 @@ class ApproachPick(Node):
         self.status_udp_port = int(p("status_udp_port", 5011).value)
         self.odom_topic = str(p("odom_topic", "/utlidar/robot_odom").value)
         self.auto_stand = bool(p("auto_stand", True).value)
+        # Reset HOME au démarrage → joints connus, évite dérive J3/J4 quand on bouge J1.
+        self.reset_arm_on_start = bool(p("reset_arm_on_start", True).value)
         rate_hz = float(p("rate_hz", 20.0).value)
 
         # Desired object pose in base_link once parked.
         # Chien juste à GAUCHE de l'objet → objet devant un peu + à droite du corps.
         # (plus petit reach_x = on avance plus près)
-        self.reach_x = float(p("reach_x", 0.0).value)
-        self.reach_y = float(p("reach_y", -0.27).value)
+        self.reach_x = float(p("reach_x", -0.2).value)
+        self.reach_y = float(p("reach_y", -1.0).value)
         self.cam_tx = float(p("cam_tx", 0.30).value)
         self.cam_ty = float(p("cam_ty", 0.0).value)
         self.cam_tz = float(p("cam_tz", 0.08).value)
 
         self.g_max_vx = float(p("goal_max_vx", 0.35).value)
-        self.g_max_vy = float(p("goal_max_vy", 0.25).value)
+        self.g_max_vy = float(p("goal_max_vy", 0.35).value)
         self.g_max_vz = float(p("goal_max_vz", 0.55).value)
         self.kp_lin = float(p("kp_lin", 1.0).value)
         self.kp_ang = float(p("kp_ang", 1.5).value)
@@ -108,14 +110,21 @@ class ApproachPick(Node):
         self.yaw_tol = float(p("yaw_tol", 0.18).value)
         self.near_dist = float(p("near_dist", 0.50).value)
         self.turn_first = float(p("turn_first", 0.55).value)
-        # Mesuré live speed_ladder_test : vx≤0.15 no_move, vx≥0.18 OK.
+        # Crab d'abord : pas d'avance X tant que |ey| > side_first (évite de coller à l'objet).
+        self.side_first = float(p("side_first", 0.30).value)
+        # Mesuré live speed_ladder_test :
+        #   vx≤0.15 no_move, vx≥0.18 OK
+        #   |vy|≤0.20 no_move (souvent), |vy|≥0.22/+ 0.25/− OK → floor 0.25
         self.min_vx = float(p("min_vx", 0.18).value)
-        self.min_vy = float(p("min_vy", 0.15).value)
+        self.min_vy = float(p("min_vy", 0.25).value)
         self.near_max_vx = float(p("near_max_vx", 0.22).value)
-        self.near_max_vy = float(p("near_max_vy", 0.18).value)
+        self.near_max_vy = float(p("near_max_vy", 0.30).value)
+        # ensure g_max_vy can exceed min_vy floor
+        if self.g_max_vy < self.min_vy:
+            self.g_max_vy = self.min_vy
         self.goal_timeout = float(p("goal_timeout", 45.0).value)
         self.odom_timeout = float(p("odom_timeout", 0.5).value)
-        self.max_goal_dist = float(p("max_goal_dist", 3.5).value)
+        self.max_goal_dist = float(p("max_goal_dist", 8.0).value)
 
         self.run_sequence = bool(p("run_sequence", True).value)
         self.sequence_script = str(
@@ -165,11 +174,20 @@ class ApproachPick(Node):
 
         self.create_timer(1.0 / rate_hz, self.tick)
         self.get_logger().info(
-            "pick UDP :%d · reach=(%.2f, %.2f) · sequence=%s"
-            % (self.udp_port, self.reach_x, self.reach_y, self.run_sequence)
+            "pick UDP :%d · reach=(%.2f, %.2f) · sequence=%s · reset_arm=%s"
+            % (
+                self.udp_port,
+                self.reach_x,
+                self.reach_y,
+                self.run_sequence,
+                self.reset_arm_on_start,
+            )
         )
         if self.auto_stand:
             self.start_stand_sequence()
+        elif self.reset_arm_on_start:
+            self.reset_arm_on_start = False
+            self._start_home_sequence()
         else:
             self.enabled = True
 
@@ -389,8 +407,6 @@ class ApproachPick(Node):
         near = dist < self.near_dist
         max_vx = self.near_max_vx if near else self.g_max_vx
         max_vy = self.near_max_vy if near else self.g_max_vy
-        vx = clamp(self.kp_lin * ex, max_vx)
-        vy = clamp(self.kp_lin * ey, max_vy)
 
         def _floor(v, vmin):
             if abs(v) < 1e-4:
@@ -399,6 +415,14 @@ class ApproachPick(Node):
                 return math.copysign(vmin, v)
             return v
 
+        # 1) Décalage Y d'abord (chien à gauche) — sinon vx domine et on colle à l'objet.
+        if abs(ey) > self.side_first:
+            vy = clamp(self.kp_lin * ey, max_vy)
+            vy = _floor(vy, min(self.min_vy, max_vy))
+            return (0.0, vy, 0.0)
+
+        vx = clamp(self.kp_lin * ex, max_vx)
+        vy = clamp(self.kp_lin * ey, max_vy)
         # Toujours un plancher hors pos_tol — sinon Go2 ignore le Move (~0.06).
         vx = _floor(vx, min(self.min_vx, max_vx))
         vy = _floor(vy, min(self.min_vy, max_vy))
@@ -489,8 +513,13 @@ class ApproachPick(Node):
                 self.seq_idx += 1
                 self.seq_deadline = None
                 if self.seq_idx >= len(self.sequence):
-                    self.enabled = True
-                    self.get_logger().info("robot prêt (pick)")
+                    if self.reset_arm_on_start:
+                        self.reset_arm_on_start = False
+                        self.get_logger().info("stand OK → reset bras HOME")
+                        self._start_home_sequence()
+                    else:
+                        self.enabled = True
+                        self.get_logger().info("robot prêt (pick)")
             return
 
         if not self.enabled:

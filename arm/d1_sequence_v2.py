@@ -33,34 +33,36 @@ MAX_ANGLE = [135.0, 90.0, 90.0, 135.0, 90.0, 135.0, 50.0]
 TOLERANCE = 10.0
 POSE_SETTLE = 2.2
 WAIT_BEFORE_GRIP = 1.5
+# Gros saut (HOME J1≈-87 → bas1 J1=90) : découper sinon le bras reste figé puis timeout.
+MOVE_MAX_STEP = 40.0
 
 GRIPPER_OPEN = 50.0  # butée firmware max (d1_cli / bridge)
-GRIPPER_CLOSE = -15.0
+GRIPPER_CLOSE = -20.0  # butée soft min J6
 GRIPPER_REACH_TOL = 5.0
 GRIPPER_STALL_EPS = 1.5
 GRIPPER_STALL_NEEDED = 2
 GRIPPER_MIN_PROGRESS = 8.0
-GRIPPER_SQUEEZE = 2.0
+GRIPPER_SQUEEZE = 8.0
 GRIPPER_OPEN_TRIES = 6
 
 SPORT_STAND_DOWN = 1005
 SPORT_RECOVERY_STAND = 1006
 SPORT_BALANCE_STAND = 1002
 
-# Pose grab fine-tune : un peu plus loin, plus droit / pince plus verticale au sol.
-# J1↑ reach, J2↓ coude moins plié, J4↑ inclinaison pince vers la verticale.
-GRAB = [85.6, 62.0, 27.0, 8.5, 22.0, -14.8]
-# Pose repliée / départ (feedback type: J1≈-87 J2≈92 — J2 clampé à 90).
-HOME = [-1.7, -87.2, 90.0, 1.7, 10.1, -19.9, 19.2]
+# Descente 2 étapes (feedback live) puis fermeture pince.
+# J0 step1=901.0 → 90.1 (typo log). J1≈90.9 → clampé 90 butée soft.
+BAS1 = [90.1, 90.0, -89.5, 13.0, 68.4, 3.8]
+BAS2 = [90.0, 90.0, -49.6, 13.0, 67.9, 3.8]
+GRAB = BAS2
+# Pose repliée / départ (feedback J2≈91.8 — clampé à 90 butée logicielle).
+HOME = [0.6, -87.4, 90.0, 3.1, 11.9, -5.6, 17.0]
 POSES = {
-    "bas_ouvert": GRAB + [GRIPPER_OPEN],
-    # Anti-plongeon : 1) lever vertical (même coude/pince que grab),
-    # 2) plier doucement déjà haut, 3) remonte finale.
-    "leve": [85.6, 40.0, 27.0, 8.5, 22.0, -14.8, GRIPPER_CLOSE],
-    "leve2": [85.6, 36.0, 20.0, 8.5, 24.0, -14.8, GRIPPER_CLOSE],
-    "remonte": [85.6, 35.0, 12.0, 8.5, 26.0, -14.8, GRIPPER_CLOSE],
+    "bas1": BAS1 + [GRIPPER_OPEN],
+    "bas_ouvert": BAS2 + [GRIPPER_OPEN],
     "home": list(HOME),
 }
+# Remontée = 1 seule consigne J1 (pas 40→36→35 : ça faisait des à-coups / allers-retours).
+REMONTE_J1 = 35.0
 
 
 def validate_pose(name, pose):
@@ -227,6 +229,45 @@ class BrasSequenceV2(Node):
             return 999.0
         return max(abs(self.current_angles[i] - target[i]) for i in range(6))
 
+    def remonte_j1_only(self, j1_target=REMONTE_J1, hold6=None, timeout=8.0):
+        """Lève uniquement J1 ; J0/J2..J5 figés. Pas d'enable forcé / pas de multi-steps."""
+        if self.current_angles is None:
+            raise RuntimeError("pas de feedback bras")
+        arm = [clamp_angle(i, self.current_angles[i]) for i in range(6)]
+        j1 = clamp_angle(1, j1_target)
+        j6 = (
+            clamp_angle(6, hold6)
+            if hold6 is not None
+            else clamp_angle(6, self.current_angles[6])
+        )
+        pose = list(arm)
+        pose[1] = j1
+        pose.append(j6)
+        validate_pose("remonte_j1", pose)
+        print(
+            "remonte J1 only → %.1f (start=%.1f) · bras figé"
+            % (j1, self.current_angles[1])
+        )
+        self.publish_pose(pose)
+        t0 = time.time()
+        last_pub = t0
+        while rclpy.ok() and time.time() - t0 < timeout:
+            self.spin_sleep(0.25)
+            err = abs(self.current_angles[1] - j1)
+            print("  J1=%.1f · err=%.1f" % (self.current_angles[1], err))
+            if err <= TOLERANCE:
+                print("  J1 OK")
+                break
+            # re-pub rare, même consigne — pas de nouvelle cible / pas d'enable
+            now = time.time()
+            if now - last_pub >= POSE_SETTLE:
+                self.publish_pose(pose)
+                last_pub = now
+        print(
+            "OK remonte · "
+            + " ".join("%6.1f" % x for x in self.current_angles)
+        )
+
     def _j6_cmd(self, target_j6):
         if self.gripper_hold_deg is None:
             return clamp_angle(6, target_j6)
@@ -234,10 +275,10 @@ class BrasSequenceV2(Node):
             6, min(float(self.gripper_hold_deg), float(target_j6))
         )
 
-    def move_to(self, name, target, max_tries=10, must_arrive=True):
+    def move_to(self, name, target, max_tries=10, must_arrive=True, force_enable=False):
         """
         Une seule consigne cible, répétée jusqu'à arriver (ou max_tries).
-        Pas d'intermédiaires → pas d'aller-retour.
+        force_enable seulement après StandDown — sinon ça coupe la trajectoire.
         """
         print("\n---- %s ----" % name)
         target = [clamp_angle(i, target[i]) for i in range(7)]
@@ -246,8 +287,9 @@ class BrasSequenceV2(Node):
         if self.current_angles is None:
             raise RuntimeError("pas de feedback bras")
 
-        self.ensure_enable(force=True)
-        self.spin_sleep(0.3)
+        self.ensure_enable(force=force_enable)
+        if force_enable:
+            self.spin_sleep(0.5)
 
         for k in range(1, max_tries + 1):
             rclpy.spin_once(self, timeout_sec=0.05)
@@ -278,6 +320,42 @@ class BrasSequenceV2(Node):
             "OK %s · " % name
             + " ".join("%6.1f" % x for x in self.current_angles)
         )
+
+    def move_to_staged(self, name, target, max_step=MOVE_MAX_STEP, max_tries=8, must_arrive=True):
+        """Découpe les gros sauts (surtout J1 HOME→bas) en paliers ≤ max_step."""
+        target = [clamp_angle(i, target[i]) for i in range(7)]
+        target[6] = self._j6_cmd(target[6])
+        validate_pose(name, target)
+        if self.current_angles is None:
+            raise RuntimeError("pas de feedback bras")
+
+        stage = 0
+        while rclpy.ok():
+            cur = [clamp_angle(i, self.current_angles[i]) for i in range(6)]
+            deltas = [target[i] - cur[i] for i in range(6)]
+            max_d = max(abs(d) for d in deltas)
+            if max_d <= TOLERANCE:
+                print("staged %s déjà proche (err=%.1f°)" % (name, max_d))
+                break
+            if max_d <= max_step:
+                self.move_to(
+                    name, target, max_tries=max_tries, must_arrive=must_arrive
+                )
+                break
+            scale = max_step / max_d
+            inter = [clamp_angle(i, cur[i] + deltas[i] * scale) for i in range(6)]
+            inter.append(target[6])
+            stage += 1
+            print(
+                "\n[staged %s #%d] maxΔ=%.1f° → J1 %.1f→%.1f"
+                % (name, stage, max_d, cur[1], inter[1])
+            )
+            self.move_to(
+                "%s_s%d" % (name, stage),
+                inter,
+                max_tries=max_tries,
+                must_arrive=False,
+            )
 
     def open_gripper_max(self, target=GRIPPER_OPEN, tries=GRIPPER_OPEN_TRIES):
         """Ouvre la pince au max (J6) sans bouger le bras — avant la descente grab."""
@@ -439,6 +517,9 @@ def main():
         if lie:
             print("\n[1] StandDown")
             node.go2_lie_down()
+            # Re-couple après lie : sinon bas1 reste figé plusieurs tries.
+            node.ensure_enable(force=True)
+            node.spin_sleep(1.0)
         else:
             print("\n[1] --no-lie")
 
@@ -446,22 +527,30 @@ def main():
             print("\n===== lie-only OK =====\n")
             return
 
-        # 2) Ouvrir pince au max AVANT de descendre (pas de fermeture avant grab)
+        # 2) Ouvrir pince au max AVANT de descendre
         print("\n[2] Ouvrir pince au max")
         print("  →", node.open_gripper_max(target=GRIPPER_OPEN))
 
-        # 3) Descendre en pose grab (pince déjà ouverte, on ne ferme pas)
-        print("\n[3] Descendre (grab, pince ouverte)")
-        node.move_to(
-            "bas_ouvert", POSES["bas_ouvert"], max_tries=10, must_arrive=True
+        # 3) Descente step1 puis step2 — staged car J1 fait ~180° depuis HOME.
+        print("\n[3a] Baisser bras (step1, staged)")
+        node.move_to_staged(
+            "bas1", POSES["bas1"], max_step=MOVE_MAX_STEP, max_tries=8, must_arrive=True
+        )
+        print("\n[3b] Baisser bras (step2 / grab)")
+        node.move_to_staged(
+            "bas_ouvert",
+            POSES["bas_ouvert"],
+            max_step=MOVE_MAX_STEP,
+            max_tries=8,
+            must_arrive=True,
         )
 
         # 4) Attendre avant de pincer — uniquement une fois en position
         print("\n[4] Attente avant pince (%.1fs)" % WAIT_BEFORE_GRIP)
         node.spin_sleep(WAIT_BEFORE_GRIP)
 
-        # 5) Pincer (bras déjà en bas, ne bouge plus)
-        print("\n[5] Pincer")
+        # 5) Pincer (bras figé). Si J6 ne va pas à CLOSE → objet saisi, on garde.
+        print("\n[5] Fermer pince")
         result = node.close_gripper_detect_grasp(
             target=GRIPPER_CLOSE, pulses=4
         )
@@ -470,14 +559,9 @@ def main():
         print("  pause bus 2s")
         node.spin_sleep(2.0)
 
-        # 6) Remonter sans plonger / ramener trop tôt : lever → plier haut → remonte
-        print("\n[6] Remonter le bras")
-        hold6 = node.gripper_hold_deg
-        for name in ("leve", "leve2", "remonte"):
-            pose = list(POSES[name])
-            if hold6 is not None:
-                pose[6] = hold6
-            node.move_to(name, pose, max_tries=4, must_arrive=False)
+        # 6) Remonter : 1× J1 → 35°, reste figé (évite allers-retours move_to/enable).
+        print("\n[6] Remonter le bras (J1 only)")
+        node.remonte_j1_only(j1_target=REMONTE_J1, hold6=node.gripper_hold_deg)
         node.spin_sleep(1.0)
 
         # 7) Remonter le chien — bras reste en couple
