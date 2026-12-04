@@ -1,0 +1,594 @@
+#!/usr/bin/env python3
+"""Follow a patrol path sent by the host GUI as UDP JSON.
+
+Jazzy→Foxy typed DDS (std_msgs/String) cannot deserialize across distros.
+The GUI therefore sends the path over WiFi UDP (default port 5006):
+
+    {"type":"path","frame_id":"map","seq":1,"poses":[{"x":0,"y":0,"theta":0}, ...]}
+
+Drive stack from command_pro.py: /utlidar/robot_odom → sport Move.
+Teleop /cmd_vel cancels the path. /go2_cmd cancel|stand.
+"""
+import json
+import math
+import socket
+import threading
+import time
+
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import (
+    DurabilityPolicy,
+    HistoryPolicy,
+    QoSProfile,
+    ReliabilityPolicy,
+)
+from geometry_msgs.msg import Twist
+from nav_msgs.msg import Odometry, Path
+from geometry_msgs.msg import PoseStamped
+from std_msgs.msg import String
+
+try:
+    from unitree_api.msg import Request
+except ImportError:
+    from unitree_go.msg import Request
+
+
+SPORT_API = {
+    "damp": 1001,
+    "balance_stand": 1002,
+    "stop_move": 1003,
+    "stand_up": 1004,
+    "stand_down": 1005,
+    "recovery_stand": 1006,
+    "move": 1008,
+    "sit": 1009,
+    "rise_sit": 1010,
+}
+
+KEEPS_MOVE_ENABLED = {"balance_stand", "recovery_stand", "stop_move"}
+
+
+def clamp(value, limit):
+    return max(-limit, min(limit, value))
+
+
+def wrap(angle):
+    return math.atan2(math.sin(angle), math.cos(angle))
+
+
+def quat_to_yaw(q):
+    norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+    if norm < 1e-9:
+        return None
+    return math.atan2(
+        2.0 * (q.w * q.z + q.x * q.y),
+        1.0 - 2.0 * (q.y * q.y + q.z * q.z),
+    )
+
+
+def yaw_to_quat(yaw):
+    return (0.0, 0.0, math.sin(yaw * 0.5), math.cos(yaw * 0.5))
+
+
+class PathFollower(Node):
+    def __init__(self):
+        super().__init__("go2_path_follower")
+        p = self.declare_parameter
+
+        self.path_udp_port = int(p("path_udp_port", 5006).value)
+        self.gui_host = str(p("gui_host", "192.168.23.74").value)
+        self.gui_udp_port = int(p("gui_udp_port", 5005).value)
+        self.odom_topic = p("odom_topic", "/utlidar/robot_odom").value
+        self.auto_stand = p("auto_stand", True).value
+        rate_hz = float(p("rate_hz", 20.0).value)
+
+        self.max_vx = float(p("max_vx", 0.6).value)
+        self.max_vy = float(p("max_vy", 0.4).value)
+        self.max_vz = float(p("max_vz", 0.8).value)
+        self.cmd_timeout = float(p("cmd_timeout", 0.6).value)
+
+        self.g_max_vx = float(p("goal_max_vx", 0.4).value)
+        self.g_max_vy = float(p("goal_max_vy", 0.3).value)
+        self.g_max_vz = float(p("goal_max_vz", 0.6).value)
+        self.kp_lin = float(p("kp_lin", 1.0).value)
+        self.kp_ang = float(p("kp_ang", 1.5).value)
+        self.pos_tol = float(p("pos_tol", 0.15).value)
+        self.yaw_tol = float(p("yaw_tol", 0.15).value)
+        self.near_dist = float(p("near_dist", 0.35).value)
+        self.turn_first = float(p("turn_first", 0.5).value)
+        self.goal_timeout = float(p("goal_timeout", 90.0).value)
+        self.odom_timeout = float(p("odom_timeout", 0.5).value)
+        self.max_waypoint_dist = float(p("max_waypoint_dist", 20.0).value)
+        self.start_at_nearest = bool(p("start_at_nearest", True).value)
+        self.apply_waypoint_yaw = bool(p("apply_waypoint_yaw", False).value)
+        self.ignore_frame_mismatch = bool(p("ignore_frame_mismatch", True).value)
+
+        self.pub = self.create_publisher(Request, "/api/sport/request", 10)
+        self.status_pub = self.create_publisher(String, "/go2/patrol_status", 10)
+        self.path_vis_pub = self.create_publisher(Path, "/go2/patrol_path_active", 10)
+
+        self.create_subscription(Twist, "/cmd_vel", self.on_cmd_vel, 10)
+        self.create_subscription(String, "/go2_cmd", self.on_go2_cmd, 10)
+        # Unitree bare-DDS odom is RELIABLE+volatile.
+        odom_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=10,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        self.create_subscription(Odometry, self.odom_topic, self.on_odom, odom_qos)
+
+        self.vx = self.vy = self.vz = 0.0
+        self.last_cmd_time = 0.0
+        self.was_moving = False
+        self.enabled = False
+
+        self.sequence = []
+        self.seq_idx = 0
+        self.seq_deadline = None
+
+        self.odom = None
+        self.odom_time = 0.0
+        self.odom_frame = ""
+        # First odom sample = origin for the GUI stream (no GPS / no map TF).
+        self._gui_odom0 = None  # (x, y, yaw)
+        self._gui_last_send = 0.0
+        self._gui_tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+        # Waypoints: list of (x, y, yaw_or_None)
+        self.waypoints = []
+        self.wp_index = 0
+        self.path_frame = ""
+        self.path_seq = -1
+        self.goal = None
+        self.phase = None
+        self.goal_start = 0.0
+
+        self._udp_lock = threading.Lock()
+        self._udp_pending = None
+        self._udp_stop = False
+        self._udp_sock = None
+        self._udp_thread = threading.Thread(target=self._udp_loop, name="path_udp")
+        self._udp_thread.daemon = True
+        self._udp_thread.start()
+
+        self.create_timer(1.0 / rate_hz, self.tick)
+
+        self.get_logger().info(
+            "UDP path :%d → sport Move ; odom %s → GUI %s:%d"
+            % (self.path_udp_port, self.odom_topic, self.gui_host, self.gui_udp_port)
+        )
+        if self.auto_stand:
+            self.start_stand_sequence()
+        else:
+            self.enabled = True
+            self.get_logger().info("auto_stand off : Move autorisé tout de suite")
+
+    # ------------------------------------------------------------------
+    def send(self, api_name, params=None):
+        msg = Request()
+        msg.header.identity.id = int(time.time() * 1000)
+        msg.header.identity.api_id = SPORT_API[api_name]
+        msg.parameter = json.dumps(params) if params is not None else ""
+        self.pub.publish(msg)
+
+    def set_status(self, text):
+        self.status_pub.publish(String(data=text))
+        self.get_logger().info("[patrol] %s" % text)
+
+    def start_stand_sequence(self):
+        self.clear_path("canceled")
+        self.enabled = False
+        self.was_moving = False
+        self.sequence = [("recovery_stand", 3.0), ("balance_stand", 1.5)]
+        self.seq_idx = 0
+        self.seq_deadline = None
+        self.get_logger().info("séquence mise debout…")
+
+    def clear_path(self, status=None):
+        had = bool(self.waypoints) or self.goal is not None
+        self.waypoints = []
+        self.wp_index = 0
+        self.goal = None
+        self.phase = None
+        if had and status:
+            self.set_status(status)
+
+    # ------------------------------------------------------------------
+    def _send_gui_json(self, obj):
+        try:
+            payload = json.dumps(obj, separators=(",", ":"), allow_nan=False).encode(
+                "utf-8"
+            )
+            self._gui_tx.sendto(payload, (self.gui_host, self.gui_udp_port))
+        except (OSError, ValueError) as exc:
+            self.get_logger().warning("UDP GUI: %s" % exc)
+
+    def on_odom(self, msg):
+        pos = msg.pose.pose.position
+        yaw = quat_to_yaw(msg.pose.pose.orientation)
+        if yaw is None:
+            return
+        x, y = float(pos.x), float(pos.y)
+        self.odom = (x, y, yaw)
+        self.odom_time = time.monotonic()
+        self.odom_frame = msg.header.frame_id
+
+        # Stream pose relative to the first sample. The GUI anchors that to
+        # wherever the dog was placed on the map (no GPS).
+        now = self.odom_time
+        if self._gui_odom0 is None:
+            self._gui_odom0 = (x, y, yaw)
+            self._send_gui_json({"type": "odom_pose", "x": 0.0, "y": 0.0, "theta": 0.0})
+            self._gui_last_send = now
+            return
+        if now - self._gui_last_send < 0.05:  # ~20 Hz
+            return
+        x0, y0, yaw0 = self._gui_odom0
+        dx, dy = x - x0, y - y0
+        c, s = math.cos(yaw0), math.sin(yaw0)
+        xr = c * dx + s * dy
+        yr = -s * dx + c * dy
+        tr = wrap(yaw - yaw0)
+        self._gui_last_send = now
+        self._send_gui_json(
+            {"type": "odom_pose", "x": float(xr), "y": float(yr), "theta": float(tr)}
+        )
+
+    def on_cmd_vel(self, msg):
+        self.vx = clamp(msg.linear.x, self.max_vx)
+        self.vy = clamp(msg.linear.y, self.max_vy)
+        self.vz = clamp(msg.angular.z, self.max_vz)
+        self.last_cmd_time = time.monotonic()
+        if self.goal is not None and any(
+            abs(v) > 1e-3 for v in (self.vx, self.vy, self.vz)
+        ):
+            self.clear_path("canceled (teleop)")
+
+    def on_go2_cmd(self, msg):
+        name = msg.data.strip().lower()
+        if name in ("cancel", "cancel_goal", "cancel_path"):
+            self.clear_path("canceled")
+            return
+        if name == "stand":
+            self.start_stand_sequence()
+            return
+        if name not in SPORT_API or name == "move":
+            self.get_logger().warn("commande inconnue : '%s'" % name)
+            return
+        self.clear_path("canceled")
+        self.sequence = []
+        self.seq_idx = 0
+        self.seq_deadline = None
+        self.was_moving = False
+        self.enabled = name in KEEPS_MOVE_ENABLED
+        self.send(name)
+        state = "actif" if self.enabled else "désactivé"
+        self.get_logger().info("commande '%s' envoyée. pilotage %s" % (name, state))
+
+    def _udp_loop(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("0.0.0.0", self.path_udp_port))
+        except OSError as exc:
+            self.get_logger().error(
+                "bind UDP :%d impossible : %s" % (self.path_udp_port, exc)
+            )
+            sock.close()
+            return
+        sock.settimeout(0.5)
+        self._udp_sock = sock
+        self.get_logger().info("écoute UDP path 0.0.0.0:%d" % self.path_udp_port)
+        while not self._udp_stop:
+            try:
+                data, addr = sock.recvfrom(65535)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                text = data.decode("utf-8")
+                payload = json.loads(text)
+            except (UnicodeDecodeError, ValueError) as exc:
+                self.get_logger().warn("UDP path invalide de %s : %s" % (addr, exc))
+                continue
+            with self._udp_lock:
+                self._udp_pending = payload
+            self.get_logger().info(
+                "UDP path reçu de %s (%d octets)" % (addr[0], len(data))
+            )
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    def _drain_udp_path(self):
+        with self._udp_lock:
+            data = self._udp_pending
+            self._udp_pending = None
+        if data is not None:
+            self.load_path(data)
+
+    def load_path(self, data):
+        if not isinstance(data, dict):
+            self.get_logger().error("path JSON : objet attendu")
+            return
+
+        raw = data.get("poses") or []
+        if len(raw) < 2:
+            self.get_logger().warn("path trop court (%d poses)" % len(raw))
+            return
+
+        frame = str(data.get("frame_id") or "map")
+        seq = int(data.get("seq") or 0)
+        relative = frame in ("robot_start", "base", "base_link") or bool(
+            data.get("relative")
+        )
+
+        if relative:
+            if self.odom is None:
+                self.get_logger().error("path relatif refusé : pas d'odom")
+                self.set_status("rejected_no_odom")
+                return
+            ox, oy, oyaw = self.odom
+            c, s = math.cos(oyaw), math.sin(oyaw)
+            wps = []
+            for i, item in enumerate(raw):
+                try:
+                    xr = float(item["x"])
+                    yr = float(item["y"])
+                    thr = float(item.get("theta", 0.0))
+                except (KeyError, TypeError, ValueError) as exc:
+                    self.get_logger().error("pose %d invalide : %s" % (i, exc))
+                    return
+                gx = ox + c * xr - s * yr
+                gy = oy + s * xr + c * yr
+                gyaw = wrap(oyaw + thr) if self.apply_waypoint_yaw else None
+                wps.append((gx, gy, gyaw))
+            # Re-zero GUI stream so the map dog tracks this mission origin.
+            self._gui_odom0 = (ox, oy, oyaw)
+            self._send_gui_json(
+                {"type": "odom_pose", "x": 0.0, "y": 0.0, "theta": 0.0}
+            )
+            self.wp_index = 0
+            self.get_logger().info(
+                "path relatif → odom origin (%.2f, %.2f, %.0f°)"
+                % (ox, oy, math.degrees(oyaw))
+            )
+        else:
+            if (
+                self.odom_frame
+                and frame
+                and frame != self.odom_frame
+                and not self.ignore_frame_mismatch
+            ):
+                self.get_logger().error(
+                    "frame path '%s' != odom '%s'" % (frame, self.odom_frame)
+                )
+                self.set_status("rejected_frame")
+                return
+            wps = []
+            for i, item in enumerate(raw):
+                try:
+                    x = float(item["x"])
+                    y = float(item["y"])
+                    theta = float(item.get("theta", 0.0))
+                except (KeyError, TypeError, ValueError) as exc:
+                    self.get_logger().error("pose %d invalide : %s" % (i, exc))
+                    return
+                yaw = theta if self.apply_waypoint_yaw else None
+                wps.append((x, y, yaw))
+            self.wp_index = self._pick_start_index(wps)
+
+        self.path_frame = frame
+        self.path_seq = seq
+        self.waypoints = wps
+        self.publish_path_vis(wps, "odom" if relative else frame)
+        self.set_status(
+            "path_loaded seq=%d poses=%d start=%d relative=%s"
+            % (seq, len(wps), self.wp_index, relative)
+        )
+        self._arm_current_waypoint()
+
+    def _pick_start_index(self, wps):
+        if not self.start_at_nearest or self.odom is None:
+            return 0
+        x, y, _ = self.odom
+        best_i, best_d = 0, float("inf")
+        for i, (wx, wy, _) in enumerate(wps):
+            d = math.hypot(wx - x, wy - y)
+            if d < best_d:
+                best_d, best_i = d, i
+        return best_i
+
+    def publish_path_vis(self, wps, frame):
+        path = Path()
+        path.header.stamp = self.get_clock().now().to_msg()
+        path.header.frame_id = frame or "map"
+        for x, y, yaw in wps:
+            ps = PoseStamped()
+            ps.header = path.header
+            ps.pose.position.x = x
+            ps.pose.position.y = y
+            if yaw is None:
+                ps.pose.orientation.w = 1.0
+            else:
+                qx, qy, qz, qw = yaw_to_quat(yaw)
+                ps.pose.orientation.x = qx
+                ps.pose.orientation.y = qy
+                ps.pose.orientation.z = qz
+                ps.pose.orientation.w = qw
+            path.poses.append(ps)
+        self.path_vis_pub.publish(path)
+
+    def _arm_current_waypoint(self):
+        if self.wp_index >= len(self.waypoints):
+            self.goal = None
+            self.phase = None
+            self.waypoints = []
+            self.set_status("path_done")
+            return
+        if not self.enabled:
+            self.get_logger().warn("path en attente : robot pas prêt")
+            return
+        now = time.monotonic()
+        if not self.odom_is_fresh(now):
+            self.get_logger().warn("path en attente : pas d'odom fraîche")
+            return
+
+        gx, gy, gyaw = self.waypoints[self.wp_index]
+        x, y, _ = self.odom
+        dist = math.hypot(gx - x, gy - y)
+        if dist > self.max_waypoint_dist:
+            self.get_logger().warn(
+                "waypoint %d à %.1f m > max_waypoint_dist %.1f — path annulé"
+                % (self.wp_index, dist, self.max_waypoint_dist)
+            )
+            self.clear_path("rejected_far")
+            return
+
+        self.goal = (gx, gy, gyaw)
+        self.phase = "drive"
+        self.goal_start = now
+        self.set_status(
+            "driving wp=%d/%d dist=%.2f"
+            % (self.wp_index + 1, len(self.waypoints), dist)
+        )
+
+    def odom_is_fresh(self, now):
+        return self.odom is not None and (now - self.odom_time) < self.odom_timeout
+
+    # ------------------------------------------------------------------
+    def goal_step(self, now):
+        zero = (0.0, 0.0, 0.0)
+        if not self.odom_is_fresh(now):
+            self.get_logger().warn("odom perdue : arrêt")
+            self.clear_path("odom_lost")
+            return zero
+        if now - self.goal_start > self.goal_timeout:
+            self.set_status("timeout wp=%d" % self.wp_index)
+            self.goal = None
+            self.phase = None
+            # skip to next
+            self.wp_index += 1
+            self._arm_current_waypoint()
+            return zero
+
+        x, y, yaw = self.odom
+        gx, gy, gyaw = self.goal
+        dx, dy = gx - x, gy - y
+        dist = math.hypot(dx, dy)
+
+        if self.phase == "drive" and dist <= self.pos_tol:
+            self.phase = "align"
+
+        if self.phase == "drive":
+            if dist > self.near_dist:
+                heading_err = wrap(math.atan2(dy, dx) - yaw)
+                vz = clamp(self.kp_ang * heading_err, self.g_max_vz)
+                if abs(heading_err) > self.turn_first:
+                    return (0.0, 0.0, vz)
+                vx = min(self.kp_lin * dist, self.g_max_vx)
+                return (vx, 0.0, vz)
+            c, s = math.cos(yaw), math.sin(yaw)
+            ex = c * dx + s * dy
+            ey = -s * dx + c * dy
+            vx = clamp(self.kp_lin * ex, self.g_max_vx)
+            vy = clamp(self.kp_lin * ey, self.g_max_vy)
+            vz = 0.0
+            if gyaw is not None:
+                vz = clamp(self.kp_ang * wrap(gyaw - yaw), self.g_max_vz)
+            return (vx, vy, vz)
+
+        if gyaw is None:
+            self._waypoint_reached()
+            return zero
+        yaw_err = wrap(gyaw - yaw)
+        if abs(yaw_err) <= self.yaw_tol:
+            self._waypoint_reached()
+            return zero
+        return (0.0, 0.0, clamp(self.kp_ang * yaw_err, self.g_max_vz))
+
+    def _waypoint_reached(self):
+        self.get_logger().info(
+            "waypoint %d/%d atteint" % (self.wp_index + 1, len(self.waypoints))
+        )
+        self.goal = None
+        self.phase = None
+        self.wp_index += 1
+        self._arm_current_waypoint()
+
+    # ------------------------------------------------------------------
+    def tick(self):
+        self._drain_udp_path()
+        now = time.monotonic()
+
+        if self.seq_idx < len(self.sequence):
+            name, duration = self.sequence[self.seq_idx]
+            if self.seq_deadline is None:
+                self.send(name)
+                self.seq_deadline = now + duration
+            elif now >= self.seq_deadline:
+                self.seq_idx += 1
+                self.seq_deadline = None
+                if self.seq_idx >= len(self.sequence):
+                    self.enabled = True
+                    self.get_logger().info("robot prêt")
+                    if self.waypoints and self.goal is None:
+                        self._arm_current_waypoint()
+            return
+
+        if not self.enabled:
+            return
+
+        # Path arrived while standing up: arm when ready.
+        if self.waypoints and self.goal is None and self.wp_index < len(self.waypoints):
+            self._arm_current_waypoint()
+
+        if self.goal is not None:
+            vx, vy, vz = self.goal_step(now)
+        else:
+            fresh = (now - self.last_cmd_time) < self.cmd_timeout
+            vx, vy, vz = (self.vx, self.vy, self.vz) if fresh else (0.0, 0.0, 0.0)
+
+        moving = any(abs(v) > 1e-3 for v in (vx, vy, vz))
+        if moving:
+            self.send("move", {"x": float(vx), "y": float(vy), "z": float(vz)})
+            self.was_moving = True
+        elif self.was_moving:
+            self.send("stop_move")
+            self.was_moving = False
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = PathFollower()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node._udp_stop = True
+        if node._udp_sock is not None:
+            try:
+                node._udp_sock.close()
+            except OSError:
+                pass
+        try:
+            node._gui_tx.close()
+        except OSError:
+            pass
+        try:
+            node.send("stop_move")
+            time.sleep(0.1)
+        except Exception:
+            pass
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

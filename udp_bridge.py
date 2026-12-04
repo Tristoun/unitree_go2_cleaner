@@ -91,13 +91,16 @@ class RobotUdpBridge(Node):
         if self.last_odom is not None:
             old_x, old_y, old_yaw = self.last_odom
             x, y, yaw = current
-
-            # Différences entre deux poses successives.
+            dx_w, dy_w = x - old_x, y - old_y
+            dtheta = self.wrap_angle(yaw - old_yaw)
+            # World delta → robot frame at previous pose (GUI Pose2D.integrate).
+            c = math.cos(old_yaw)
+            s = math.sin(old_yaw)
             self.send_json({
                 'type': 'odom',
-                'dx': x - old_x,
-                'dy': y - old_y,
-                'dtheta': self.wrap_angle(yaw - old_yaw),
+                'dx': c * dx_w + s * dy_w,
+                'dy': -s * dx_w + c * dy_w,
+                'dtheta': dtheta,
             })
 
         self.last_odom = current

@@ -1,0 +1,553 @@
+#!/usr/bin/env python3
+"""Approach a detected object then run d1_sequence_v2.
+
+Host (Jazzy) sends UDP JSON on :5010 (typed DDS Jazzy↔Foxy is unreliable):
+
+  {"type":"pick","x":0.1,"y":0.0,"z":0.8,"label":"bottle","conf":0.7}
+
+Coordinates are in camera_color_optical_frame (X right, Y down, Z forward).
+The dog stops to the LEFT of the object so the D1 arm (grab J0≈+85°) reaches it
+from the right side of the body.
+
+Drive logic mirrored from go2_patrol_control/path_follower.py (sport Move + odom).
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import socket
+import subprocess
+import threading
+import time
+
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import (
+    DurabilityPolicy,
+    HistoryPolicy,
+    QoSProfile,
+    ReliabilityPolicy,
+)
+from geometry_msgs.msg import Twist
+from nav_msgs.msg import Odometry
+from std_msgs.msg import Bool, String
+
+try:
+    from unitree_api.msg import Request
+except ImportError:
+    from unitree_go.msg import Request
+
+
+SPORT_API = {
+    "damp": 1001,
+    "balance_stand": 1002,
+    "stop_move": 1003,
+    "stand_up": 1004,
+    "stand_down": 1005,
+    "recovery_stand": 1006,
+    "move": 1008,
+    "sit": 1009,
+    "rise_sit": 1010,
+}
+
+
+def clamp(value, limit):
+    return max(-limit, min(limit, value))
+
+
+def wrap(angle):
+    return math.atan2(math.sin(angle), math.cos(angle))
+
+
+def quat_to_yaw(q):
+    norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+    if norm < 1e-9:
+        return None
+    return math.atan2(
+        2.0 * (q.w * q.z + q.x * q.y),
+        1.0 - 2.0 * (q.y * q.y + q.z * q.z),
+    )
+
+
+def optical_to_base(x, y, z, tx=0.30, ty=0.0, tz=0.08):
+    """camera_color_optical → base_link (same RPY as perception TF: -90,0,-90).
+
+    R: (x,y,z)_opt → (z, -x, -y)_base
+    """
+    return (tx + z, ty - x, tz - y)
+
+
+class ApproachPick(Node):
+    def __init__(self):
+        super().__init__("go2_approach_pick")
+        p = self.declare_parameter
+
+        self.udp_port = int(p("udp_port", 5010).value)
+        self.status_host = str(p("status_host", "192.168.23.74").value)
+        self.status_udp_port = int(p("status_udp_port", 5011).value)
+        self.odom_topic = str(p("odom_topic", "/utlidar/robot_odom").value)
+        self.auto_stand = bool(p("auto_stand", True).value)
+        rate_hz = float(p("rate_hz", 20.0).value)
+
+        # Desired object pose in base_link once parked.
+        # Chien juste à GAUCHE de l'objet → objet devant un peu + à droite du corps.
+        # (plus petit reach_x = on avance plus près)
+        self.reach_x = float(p("reach_x", 0.0).value)
+        self.reach_y = float(p("reach_y", -0.27).value)
+        self.cam_tx = float(p("cam_tx", 0.30).value)
+        self.cam_ty = float(p("cam_ty", 0.0).value)
+        self.cam_tz = float(p("cam_tz", 0.08).value)
+
+        self.g_max_vx = float(p("goal_max_vx", 0.35).value)
+        self.g_max_vy = float(p("goal_max_vy", 0.25).value)
+        self.g_max_vz = float(p("goal_max_vz", 0.55).value)
+        self.kp_lin = float(p("kp_lin", 1.0).value)
+        self.kp_ang = float(p("kp_ang", 1.5).value)
+        self.pos_tol = float(p("pos_tol", 0.10).value)
+        self.yaw_tol = float(p("yaw_tol", 0.18).value)
+        self.near_dist = float(p("near_dist", 0.50).value)
+        self.turn_first = float(p("turn_first", 0.55).value)
+        # Mesuré live speed_ladder_test : vx≤0.15 no_move, vx≥0.18 OK.
+        self.min_vx = float(p("min_vx", 0.18).value)
+        self.min_vy = float(p("min_vy", 0.15).value)
+        self.near_max_vx = float(p("near_max_vx", 0.22).value)
+        self.near_max_vy = float(p("near_max_vy", 0.18).value)
+        self.goal_timeout = float(p("goal_timeout", 45.0).value)
+        self.odom_timeout = float(p("odom_timeout", 0.5).value)
+        self.max_goal_dist = float(p("max_goal_dist", 3.5).value)
+
+        self.run_sequence = bool(p("run_sequence", True).value)
+        self.sequence_script = str(
+            p(
+                "sequence_script",
+                "/home/unitree/pfe_ws/src/arm/d1_sequence_v2.py",
+            ).value
+        )
+
+        self.pub = self.create_publisher(Request, "/api/sport/request", 10)
+        self.status_pub = self.create_publisher(String, "/go2/pick_status", 10)
+        self.cmd_vel_pub = self.create_publisher(Twist, "/go2/approach_cmd_vel", 10)
+
+        odom_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=10,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        self.create_subscription(Odometry, self.odom_topic, self.on_odom, odom_qos)
+        self.create_subscription(String, "/go2_cmd", self.on_go2_cmd, 10)
+        self.create_subscription(Bool, "/go2/arm_reset", self.on_arm_reset, 10)
+
+        self.odom = None
+        self.odom_time = 0.0
+        self.enabled = False
+        self.was_moving = False
+
+        self.sequence = []
+        self.seq_idx = 0
+        self.seq_deadline = None
+
+        self.goal = None  # (gx, gy, gyaw)
+        self.phase = None
+        self.goal_start = 0.0
+        self.busy = False
+        self._arm_proc = None
+
+        self._udp_lock = threading.Lock()
+        self._udp_pending = None
+        self._udp_stop = False
+        self._udp_sock = None
+        self._status_tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._udp_thread = threading.Thread(target=self._udp_loop, name="pick_udp")
+        self._udp_thread.daemon = True
+        self._udp_thread.start()
+
+        self.create_timer(1.0 / rate_hz, self.tick)
+        self.get_logger().info(
+            "pick UDP :%d · reach=(%.2f, %.2f) · sequence=%s"
+            % (self.udp_port, self.reach_x, self.reach_y, self.run_sequence)
+        )
+        if self.auto_stand:
+            self.start_stand_sequence()
+        else:
+            self.enabled = True
+
+    def send(self, api_name, params=None):
+        msg = Request()
+        msg.header.identity.id = int(time.time() * 1000)
+        msg.header.identity.api_id = SPORT_API[api_name]
+        msg.parameter = json.dumps(params) if params is not None else ""
+        self.pub.publish(msg)
+
+    def set_status(self, text):
+        self.status_pub.publish(String(data=text))
+        self.get_logger().info("[pick] %s" % text)
+        try:
+            payload = json.dumps(
+                {"type": "pick_status", "status": text}, separators=(",", ":")
+            ).encode("utf-8")
+            self._status_tx.sendto(
+                payload, (self.status_host, self.status_udp_port)
+            )
+        except OSError:
+            pass
+
+    def start_stand_sequence(self):
+        self.cancel_goal("canceled")
+        self.enabled = False
+        self.was_moving = False
+        self.sequence = [("recovery_stand", 3.0), ("balance_stand", 1.5)]
+        self.seq_idx = 0
+        self.seq_deadline = None
+        self.get_logger().info("séquence mise debout…")
+
+    def cancel_goal(self, status=None):
+        had = self.goal is not None or self.busy
+        self.goal = None
+        self.phase = None
+        self.busy = False
+        if had and status:
+            self.set_status(status)
+
+    def on_odom(self, msg):
+        pos = msg.pose.pose.position
+        yaw = quat_to_yaw(msg.pose.pose.orientation)
+        if yaw is None:
+            return
+        self.odom = (float(pos.x), float(pos.y), yaw)
+        self.odom_time = time.monotonic()
+        # Stream odom to host tracker (pick_trigger) so tracks survive motion / FOV loss.
+        now = self.odom_time
+        if now - getattr(self, "_last_odom_udp", 0.0) >= 0.1:
+            self._last_odom_udp = now
+            try:
+                payload = json.dumps(
+                    {
+                        "type": "odom_pose",
+                        "x": self.odom[0],
+                        "y": self.odom[1],
+                        "theta": self.odom[2],
+                    },
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                self._status_tx.sendto(
+                    payload, (self.status_host, self.status_udp_port)
+                )
+            except OSError:
+                pass
+
+    def on_go2_cmd(self, msg):
+        name = msg.data.strip().lower()
+        if name in ("cancel", "cancel_goal", "cancel_pick"):
+            self.cancel_goal("canceled")
+            if self.was_moving:
+                self.send("stop_move")
+                self.was_moving = False
+            return
+        if name == "stand":
+            self.start_stand_sequence()
+            return
+        if name in ("arm_reset", "home", "reset_arm"):
+            self._start_home_sequence()
+
+    def on_arm_reset(self, msg):
+        if msg.data:
+            self._start_home_sequence()
+
+    def _udp_loop(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("0.0.0.0", self.udp_port))
+        except OSError as exc:
+            self.get_logger().error("bind UDP :%d : %s" % (self.udp_port, exc))
+            sock.close()
+            return
+        sock.settimeout(0.5)
+        self._udp_sock = sock
+        self.get_logger().info("écoute UDP pick 0.0.0.0:%d" % self.udp_port)
+        while not self._udp_stop:
+            try:
+                data, addr = sock.recvfrom(65535)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                payload = json.loads(data.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                self.get_logger().warn("UDP pick invalide de %s : %s" % (addr, exc))
+                continue
+            with self._udp_lock:
+                self._udp_pending = payload
+            self.get_logger().info("UDP pick de %s" % (addr[0],))
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    def _drain_udp(self):
+        with self._udp_lock:
+            data = self._udp_pending
+            self._udp_pending = None
+        if data is not None:
+            self.handle_pick(data)
+
+    def handle_pick(self, data):
+        if not isinstance(data, dict):
+            return
+        typ = str(data.get("type") or "pick").lower()
+        if typ in ("cancel", "cancel_pick"):
+            self.cancel_goal("canceled")
+            return
+        if typ in ("arm_reset", "home", "reset_arm"):
+            self._start_home_sequence()
+            return
+        if typ not in ("pick", "approach_pick", "sequence"):
+            self.get_logger().warn("UDP type inconnu: %s" % typ)
+            return
+        if self.busy or self.goal is not None:
+            self.set_status("busy")
+            return
+        if self.odom is None:
+            self.set_status("rejected_no_odom")
+            return
+        if not self.enabled:
+            self.set_status("rejected_not_ready")
+            return
+
+        try:
+            cx = float(data["x"])
+            cy = float(data["y"])
+            cz = float(data["z"])
+        except (KeyError, TypeError, ValueError):
+            self.set_status("rejected_bad_xyz")
+            return
+
+        label = str(data.get("label") or "?")
+        conf = float(data.get("conf") or 0.0)
+        frame = str(data.get("frame_id") or "camera_color_optical_frame").lower()
+        if frame in ("base_link", "base", "odom_base"):
+            bx, by = cx, cy
+        else:
+            bx, by, _bz = optical_to_base(
+                cx, cy, cz, self.cam_tx, self.cam_ty, self.cam_tz
+            )
+
+        # Relative motion in base: put object at (reach_x, reach_y).
+        dx_b = bx - self.reach_x
+        dy_b = by - self.reach_y
+        ox, oy, oyaw = self.odom
+        c, s = math.cos(oyaw), math.sin(oyaw)
+        gx = ox + c * dx_b - s * dy_b
+        gy = oy + s * dx_b + c * dy_b
+        # Pas de cap imposé (gyaw=None) : translation vx/vy seule, sinon spin sur place.
+
+        dist = math.hypot(gx - ox, gy - oy)
+        if dist > self.max_goal_dist:
+            self.set_status("rejected_far dist=%.2f" % dist)
+            return
+
+        # Ré-asser balance avant Move (sinon Go2 ignore parfois la loco).
+        self.send("balance_stand")
+        self.goal = (gx, gy, None)
+        self.phase = "drive"
+        self.goal_start = time.monotonic()
+        self.busy = True
+        self.set_status(
+            "approaching label=%s conf=%.2f dist=%.2f obj_base=(%.2f,%.2f) "
+            "delta=(%.2f,%.2f)"
+            % (label, conf, dist, bx, by, dx_b, dy_b)
+        )
+
+    def odom_is_fresh(self, now):
+        return self.odom is not None and (now - self.odom_time) < self.odom_timeout
+
+    def goal_step(self, now):
+        zero = (0.0, 0.0, 0.0)
+        if not self.odom_is_fresh(now):
+            self.cancel_goal("odom_lost")
+            return zero
+        if now - self.goal_start > self.goal_timeout:
+            self.cancel_goal("timeout")
+            return zero
+
+        x, y, yaw = self.odom
+        gx, gy, _gyaw = self.goal
+        dx, dy = gx - x, gy - y
+        dist = math.hypot(dx, dy)
+
+        if dist <= self.pos_tol:
+            self._goal_reached()
+            return zero
+
+        # Holonome : erreur en base_link, pas de rotation vers le but (évite le spin).
+        c, s = math.cos(yaw), math.sin(yaw)
+        ex = c * dx + s * dy
+        ey = -s * dx + c * dy
+        near = dist < self.near_dist
+        max_vx = self.near_max_vx if near else self.g_max_vx
+        max_vy = self.near_max_vy if near else self.g_max_vy
+        vx = clamp(self.kp_lin * ex, max_vx)
+        vy = clamp(self.kp_lin * ey, max_vy)
+
+        def _floor(v, vmin):
+            if abs(v) < 1e-4:
+                return 0.0
+            if abs(v) < vmin:
+                return math.copysign(vmin, v)
+            return v
+
+        # Toujours un plancher hors pos_tol — sinon Go2 ignore le Move (~0.06).
+        vx = _floor(vx, min(self.min_vx, max_vx))
+        vy = _floor(vy, min(self.min_vy, max_vy))
+        return (vx, vy, 0.0)
+
+    def _goal_reached(self):
+        self.goal = None
+        self.phase = None
+        if self.was_moving:
+            self.send("stop_move")
+            self.was_moving = False
+        self.set_status("approach_done")
+        if self.run_sequence:
+            self._start_arm_sequence()
+        else:
+            self.busy = False
+            self.set_status("idle")
+
+    def _start_arm_sequence(self, extra_args=None, status="sequence_start"):
+        script = self.sequence_script
+        if not os.path.isfile(script):
+            self.set_status("sequence_missing %s" % script)
+            self.busy = False
+            return
+        self.set_status(status)
+        self.enabled = False  # freeze Move while arm runs
+        cmd = ["python3", script] + list(extra_args or [])
+        try:
+            self._arm_proc = subprocess.Popen(
+                cmd,
+                cwd=os.path.dirname(script) or ".",
+            )
+        except OSError as exc:
+            self.set_status("sequence_fail %s" % exc)
+            self.busy = False
+            self.enabled = True
+            return
+        # Poll from timer
+        self._arm_deadline = time.monotonic() + 180.0
+
+    def _start_home_sequence(self):
+        """Annule l'approche et ramène le bras à la pose départ."""
+        if self._arm_proc is not None and self._arm_proc.poll() is None:
+            self.set_status("busy_arm")
+            return
+        self.cancel_goal("canceled_for_home")
+        if self.was_moving:
+            self.send("stop_move")
+            self.was_moving = False
+        self.busy = True
+        self._start_arm_sequence(
+            extra_args=["--home"], status="arm_reset_start"
+        )
+
+    def _poll_arm(self, now):
+        proc = self._arm_proc
+        if proc is None:
+            return
+        ret = proc.poll()
+        if ret is None:
+            if now > getattr(self, "_arm_deadline", now + 1):
+                proc.terminate()
+                self.set_status("sequence_timeout")
+                self._arm_proc = None
+                self.busy = False
+                self.enabled = True
+            return
+        self._arm_proc = None
+        self.busy = False
+        self.enabled = True
+        if ret == 0:
+            # Distinguish home vs grab via last status prefix is overkill — generic OK.
+            self.set_status("sequence_done")
+        else:
+            self.set_status("sequence_exit %d" % ret)
+
+    def tick(self):
+        self._drain_udp()
+        now = time.monotonic()
+        self._poll_arm(now)
+
+        if self.seq_idx < len(self.sequence):
+            name, duration = self.sequence[self.seq_idx]
+            if self.seq_deadline is None:
+                self.send(name)
+                self.seq_deadline = now + duration
+            elif now >= self.seq_deadline:
+                self.seq_idx += 1
+                self.seq_deadline = None
+                if self.seq_idx >= len(self.sequence):
+                    self.enabled = True
+                    self.get_logger().info("robot prêt (pick)")
+            return
+
+        if not self.enabled:
+            return
+
+        if self.goal is not None:
+            vx, vy, vz = self.goal_step(now)
+        else:
+            vx = vy = vz = 0.0
+
+        cmd = Twist()
+        cmd.linear.x = float(vx)
+        cmd.linear.y = float(vy)
+        cmd.angular.z = float(vz)
+        self.cmd_vel_pub.publish(cmd)
+
+        moving = any(abs(v) > 1e-3 for v in (vx, vy, vz))
+        if moving:
+            self.send("move", {"x": float(vx), "y": float(vy), "z": float(vz)})
+            self.was_moving = True
+        elif self.was_moving:
+            self.send("stop_move")
+            self.was_moving = False
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = ApproachPick()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node._udp_stop = True
+        if node._udp_sock is not None:
+            try:
+                node._udp_sock.close()
+            except OSError:
+                pass
+        try:
+            node._status_tx.close()
+        except OSError:
+            pass
+        if node._arm_proc is not None and node._arm_proc.poll() is None:
+            try:
+                node._arm_proc.terminate()
+            except OSError:
+                pass
+        try:
+            node.send("stop_move")
+            time.sleep(0.1)
+        except Exception:
+            pass
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

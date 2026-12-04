@@ -26,7 +26,8 @@ Etat du but : ros2 topic echo /go2_goal_status
 
 Commandes manuelles (/go2_cmd, std_msgs/String) :
     stand, sit, stand_down, stand_up, balance_stand, recovery_stand,
-    rise_sit, stop_move, damp, cancel
+    rise_sit, stop_move, damp, cancel,
+    sit, rise_sit     # baisser / remonter (Go2 n'a pas BodyHeight)
 
 Priorites : une commande /cmd_vel NON NULLE (touche de mouvement) annule le but.
 Les Twist nuls n'annulent rien (teleop_twist_keyboard en publie regulierement).
@@ -66,7 +67,7 @@ SPORT_API = {
 }
 
 # Commandes apres lesquelles Move reste autorise.
-KEEPS_MOVE_ENABLED = {"balance_stand", "recovery_stand", "stop_move"}
+KEEPS_MOVE_ENABLED = {"balance_stand", "recovery_stand", "stop_move", "rise_sit"}
 
 
 def clamp(value, limit):
@@ -254,13 +255,21 @@ class Go2TeleopBridge(Node):
             self.finish_goal("canceled (teleop)")
 
     def on_go2_cmd(self, msg):
-        name = msg.data.strip().lower()
+        raw = msg.data.strip().lower()
+        parts = raw.split()
+        name = parts[0] if parts else ""
 
         if name in ("cancel", "cancel_goal"):
             self.finish_goal("canceled")
             return
         if name == "stand":
             self.start_stand_sequence()
+            return
+        if name == "body_height":
+            # API 1013 = A2 only ; Go2 répond 3203.
+            self.get_logger().warn(
+                "body_height non supporté sur Go2 — utilise 'sit' / 'rise_sit'"
+            )
             return
         if name not in SPORT_API or name == "move":
             self.get_logger().warn(f"Commande inconnue : '{name}'")

@@ -1,0 +1,16 @@
+pointcloud_to_laserscan:
+  ros__parameters:
+    target_frame: base_link
+    transform_tolerance: 0.05
+    # Height slice relative to base_link (floor ~0, body/legs filtered)
+    min_height: -0.10
+    max_height: 0.40
+    angle_min: -3.14159
+    angle_max: 3.14159
+    angle_increment: 0.0058
+    scan_time: 0.1
+    range_min: 0.30
+    range_max: 15.0
+    use_inf: true
+    inf_epsilon: 1.0
+    concurrency_level: 1
