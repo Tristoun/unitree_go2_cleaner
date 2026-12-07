@@ -1,0 +1,50 @@
+# Colcon / ROS 2 workspace
+build/
+install/
+log/
+# Sometimes created at workspace root on Jetson
+maps/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+*.egg
+.venv*/
+venv/
+
+# Editor / IDE / agents
+.vscode/
+.idea/
+*.swp
+*~
+.claude/
+.cursor/
+
+# Local reference dumps / install copies (not source)
+_robot_ref/
+
+# Maps / sensor dumps (large binaries)
+*.pgm
+*.png
+*.pcd
+*.ply
+*.las
+*.bag
+*.db3
+*.mcap
+*.pt
+*.onnx
+*.engine
+
+# Hesai / driver runtime logs
+*.log
+log.log
+logs/
+
+# OS junk
+.DS_Store
+Thumbs.db

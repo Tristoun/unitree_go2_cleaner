@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!-- Host PC → Go2 over wifi. Use ROS_DOMAIN_ID=0 with the robot stack (GUI sets it). -->
+<CycloneDDS>
+  <Domain id="any">
+    <General>
+      <Interfaces>
+        <!-- autre projet (cdr2027) : address="192.168.23.234" -->
+        <NetworkInterface address="192.168.23.74"/>
+      </Interfaces>
+      <AllowMulticast>true</AllowMulticast>
+    </General>
+    <Discovery>
+      <ParticipantIndex>auto</ParticipantIndex>
+      <MaxAutoParticipantIndex>100</MaxAutoParticipantIndex>
+      <Peers>
+        <Peer address="192.168.23.251"/>
+      </Peers>
+    </Discovery>
+  </Domain>
+</CycloneDDS>
