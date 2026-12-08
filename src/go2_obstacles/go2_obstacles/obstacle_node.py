@@ -92,6 +92,10 @@ class ObstacleNode(Node):
         self.range_min = float(p("range_min", 0.35).value)
         # XT16 ~30–40 m utiles — pas de coupe courte volontaire
         self.range_max = float(p("range_max", 30.0).value)
+        # Corps + boîte / payload collés au chien (base_link XY)
+        self.body_radius = float(p("body_radius", 0.55).value)
+        # Demi-plan avant seulement : bras D1 + cage derrière polluent le lidar
+        self.x_min = float(p("x_min", 0.0).value)
         self.stride = int(p("point_stride", 3).value)
         self.grid = float(p("grid_res", 0.25).value)
         # Loin = peu de points/cellule : seuil bas (sinon murs lointains disparaissent)
@@ -126,13 +130,15 @@ class ObstacleNode(Node):
 
         self.get_logger().info(
             "obstacles · cloud=%s → base_link extrinsics (%.2f,%.2f,%.2f) yaw=%.2f · "
-            "front[%.2f..%.2f] ±y=%.2f block<%.2f · UDP %s:%d+%d"
+            "body_r=%.2f x_min=%.2f · front[%.2f..%.2f] ±y=%.2f block<%.2f · UDP %s:%d+%d"
             % (
                 self.cloud_topic,
                 self.lx,
                 self.ly,
                 self.lz,
                 self.lyaw,
+                self.body_radius,
+                self.x_min,
                 self.front_x0,
                 self.front_x1,
                 self.front_y,
@@ -160,8 +166,10 @@ class ObstacleNode(Node):
             bx, by, bz = self.to_base(x, y, z)
             if bz < self.z_min or bz > self.z_max:
                 continue
+            if bx < self.x_min:
+                continue
             r = math.hypot(bx, by)
-            if r < 0.05 or r > self.range_max:
+            if r < self.body_radius or r > self.range_max:
                 continue
 
             # Front corridor clearance (étape 2)

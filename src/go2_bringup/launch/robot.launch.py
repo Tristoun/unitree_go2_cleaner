@@ -24,7 +24,7 @@ ENABLE_D1 = "true"         # d1 serve + bridge
 ENABLE_LIDAR = "true"      # Hesai PandarXT-16 → /lidar_points (eth0 192.168.123.x)
 ENABLE_OBSTACLES = "true"  # clusters + front_blocked
 ENABLE_PATROL = "true"     # path follower UDP :5006 → sport Move
-ENABLE_PICK = "false"      # pick désactivé pour l’instant (réintégrer plus tard)
+ENABLE_PICK = "true"       # approach + d1_sequence (cohabite avec patrouille via /go2/pick_busy)
 # ---------------------------------------------------------------------------
 
 
@@ -148,6 +148,8 @@ def generate_launch_description():
                 "z_max": 1.50,
                 "range_min": 0.35,   # ignore armature Hesai
                 "range_max": 30.0,  # voir loin (XT16)
+                "body_radius": 0.55,  # ignore corps / boîte collée
+                "x_min": 0.0,        # ignore arrière (bras D1)
                 "front_x_min": 0.25,
                 "front_x_max": 1.50,
                 "front_y_half": 0.30,
@@ -189,42 +191,51 @@ def generate_launch_description():
                 "kp_ang": 1.8,
                 "obstacle_stop": True,
                 "obstacle_stop_x": 1.20,
-                "obstacle_stop_y": 0.35,
+                "obstacle_stop_y": 0.45,
+                # Empreinte : boîte gauche jusqu’à 43 cm du centre
+                "robot_half_left": 0.43,
+                "robot_half_right": 0.20,
+                "avoid_margin": 0.12,
+                "obst_cell_half": 0.13,
                 "avoid_after_sec": 10.0,
                 "avoid_back_sec": 1.2,
                 "avoid_side_sec": 1.8,
+                "avoid_side_min_sec": 0.7,
+                "avoid_side_max_sec": 4.5,
                 "avoid_fwd_sec": 1.5,
                 "avoid_max_attempts": 2,
             }],
         ),
 
-        # ---- approche + séquence pick (off pour l’instant) ----
-        # Node(
-        #     condition=IfCondition(enable_pick),
-        #     package="go2_pick",
-        #     executable="approach_pick",
-        #     name="go2_approach_pick",
-        #     output="screen",
-        #     parameters=[{
-        #         "udp_port": 5010,
-        #         "status_host": "192.168.23.74",
-        #         "status_udp_port": 5011,
-        #         "odom_topic": "/utlidar/robot_odom",
-        #         "reach_x": -0.2,
-        #         "reach_y": -1.0,
-        #         "max_goal_dist": 8.0,
-        #         "side_first": 0.30,
-        #         "pos_tol": 0.10,
-        #         "goal_max_vx": 0.30,
-        #         "goal_max_vy": 0.35,
-        #         "min_vx": 0.18,
-        #         "min_vy": 0.25,
-        #         "near_max_vx": 0.22,
-        #         "near_max_vy": 0.30,
-        #         "sequence_script": "/home/unitree/pfe_ws/src/arm/d1_sequence_v2.py",
-        #         "run_sequence": True,
-        #         "auto_stand": True,
-        #         "reset_arm_on_start": True,
-        #     }],
-        # ),
+        # ---- approche + séquence pick (patrouille en hold via /go2/pick_busy) ----
+        Node(
+            condition=IfCondition(enable_pick),
+            package="go2_pick",
+            executable="approach_pick",
+            name="go2_approach_pick",
+            output="screen",
+            parameters=[{
+                "udp_port": 5010,
+                "status_host": "192.168.23.74",
+                "status_udp_port": 5011,
+                "odom_topic": "/utlidar/robot_odom",
+                "reach_x": 0.11,
+                "reach_y": -0.45,
+                "reach_y_min": -0.35,  # déjà assez à droite → pas de crab gauche
+                "max_goal_dist": 8.0,
+                "side_first": 0.30,
+                "pos_tol": 0.05,
+                "goal_max_vx": 0.30,
+                "goal_max_vy": 0.35,
+                "min_vx": 0.18,
+                "min_vy": 0.25,
+                "near_max_vx": 0.22,
+                "near_max_vy": 0.30,
+                "sequence_script": "/home/unitree/pfe_ws/src/arm/d1_sequence_v2.py",
+                "run_sequence": True,
+                # Patrouille gère le stand ; pick reset le bras au boot
+                "auto_stand": False,
+                "reset_arm_on_start": True,
+            }],
+        ),
     ])

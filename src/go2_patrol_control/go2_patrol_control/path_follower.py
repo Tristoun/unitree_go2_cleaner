@@ -106,11 +106,20 @@ class PathFollower(Node):
         # Frein / évitement obstacles (base_link depuis go2_obstacles)
         self.obstacle_stop = bool(p("obstacle_stop", True).value)
         self.obst_stop_x = float(p("obstacle_stop_x", 1.20).value)
-        self.obst_stop_y = float(p("obstacle_stop_y", 0.35).value)
+        # Legacy isotropic half-width (fallback) — préférer empreinte asymétrique
+        self.obst_stop_y = float(p("obstacle_stop_y", 0.45).value)
         self.obst_x_min = float(p("obstacle_x_min", 0.25).value)
+        # Empreinte robot (base_link) : boîte à gauche → 43 cm depuis le centre
+        self.robot_half_left = float(p("robot_half_left", 0.43).value)
+        self.robot_half_right = float(p("robot_half_right", 0.20).value)
+        self.avoid_margin = float(p("avoid_margin", 0.12).value)
+        # Demi-taille cellule grid go2_obstacles (0.25 m) pour estimer l’emprise
+        self.obst_cell_half = float(p("obst_cell_half", 0.13).value)
         self.avoid_after_sec = float(p("avoid_after_sec", 10.0).value)
         self.avoid_back_sec = float(p("avoid_back_sec", 1.2).value)
-        self.avoid_side_sec = float(p("avoid_side_sec", 1.8).value)
+        self.avoid_side_sec = float(p("avoid_side_sec", 1.8).value)  # fallback
+        self.avoid_side_min_sec = float(p("avoid_side_min_sec", 0.7).value)
+        self.avoid_side_max_sec = float(p("avoid_side_max_sec", 4.5).value)
         self.avoid_fwd_sec = float(p("avoid_fwd_sec", 1.5).value)
         self.avoid_vx = float(p("avoid_vx", 0.25).value)
         self.avoid_vy = float(p("avoid_vy", 0.28).value)
@@ -125,6 +134,8 @@ class PathFollower(Node):
         self.create_subscription(String, "/go2_cmd", self.on_go2_cmd, 10)
         self.create_subscription(Bool, "/go2/front_blocked", self.on_front_blocked, 10)
         self.create_subscription(PoseArray, "/go2/obstacles", self.on_obstacles, 10)
+        # Pick en cours → freiner la patrouille sans perdre le path
+        self.create_subscription(Bool, "/go2/pick_busy", self.on_pick_busy, 10)
         # Unitree bare-DDS odom is RELIABLE+volatile.
         odom_qos = QoSProfile(
             history=HistoryPolicy.KEEP_LAST,
@@ -168,9 +179,12 @@ class PathFollower(Node):
         self._avoid_phase = None
         self._avoid_until = 0.0
         self._avoid_side = 1.0  # +Y base = gauche
-        self._avoid_side_scale = 1.0
+        self._avoid_side_dur = self.avoid_side_sec
+        self._avoid_side_dist = 0.0
         self._avoid_attempts = 0
         self._stuck_wait = False  # 2 esquives ratées → attendre sans reboucler
+        self._pick_busy = False
+        self._pick_hold_logged = False
 
         self._udp_lock = threading.Lock()
         self._udp_pending = None
@@ -183,7 +197,8 @@ class PathFollower(Node):
         self.create_timer(1.0 / rate_hz, self.tick)
 
         self.get_logger().info(
-            "UDP path :%d → sport Move ; odom %s → GUI %s:%d ; obst_stop=%s x<%.2f ±y=%.2f"
+            "UDP path :%d → sport Move ; odom %s → GUI %s:%d ; obst_stop=%s x<%.2f "
+            "footprint L=%.2f R=%.2f margin=%.2f"
             % (
                 self.path_udp_port,
                 self.odom_topic,
@@ -191,7 +206,9 @@ class PathFollower(Node):
                 self.gui_udp_port,
                 self.obstacle_stop,
                 self.obst_stop_x,
-                self.obst_stop_y,
+                self.robot_half_left,
+                self.robot_half_right,
+                self.avoid_margin,
             )
         )
         if self.auto_stand:
@@ -281,100 +298,172 @@ class PathFollower(Node):
         # (trop large : freine les demi-tours même si le waypoint est libre).
         self._front_blocked = bool(msg.data)
 
+    def on_pick_busy(self, msg):
+        busy = bool(msg.data)
+        if busy and not self._pick_busy:
+            self._pick_hold_logged = False
+        if not busy and self._pick_busy:
+            self.set_status(
+                "patrol_resume_after_pick wp=%d/%d"
+                % (self.wp_index + 1, max(1, len(self.waypoints)))
+            )
+            self._pick_hold_logged = False
+        self._pick_busy = busy
+
     def on_obstacles(self, msg):
         pts = []
         for pose in msg.poses:
             pts.append((float(pose.position.x), float(pose.position.y)))
         self._obstacles_bl = pts
 
-    def path_obstacle_ahead(self):
-        """Obstacle sur le segment robot → prochain waypoint (pas tout le +X robot).
-
-        Pendant un demi-tour, le corps peut faire face à un mur sans que le
-        waypoint soit bloqué : on ne freine que si un cluster est sur la trajectoire.
-        """
-        if not self.obstacle_stop or self.odom is None or self.goal is None:
-            return False
-        if not self._obstacles_bl:
-            return False
-
+    def _path_frame(self):
+        """(ux, uy, stop_along) du segment robot→waypoint en base_link, ou None."""
+        if self.odom is None or self.goal is None:
+            return None
         x, y, yaw = self.odom
         gx, gy, _gyaw = self.goal
         dx, dy = gx - x, gy - y
         dist_goal = math.hypot(dx, dy)
         if dist_goal < 1e-3:
-            return False
-
+            return None
         c, s = math.cos(yaw), math.sin(yaw)
-        # Goal in base_link
         gbx = c * dx + s * dy
         gby = -s * dx + c * dy
         inv = 1.0 / dist_goal
         ux, uy = gbx * inv, gby * inv
-
         stop_along = min(self.obst_stop_x, dist_goal)
-        half = self.obst_stop_y
+        return ux, uy, stop_along
 
-        for ox, oy in self._obstacles_bl:
-            along = ox * ux + oy * uy
-            if along < self.obst_x_min or along > stop_along:
-                continue
-            # distance latérale au rayon vers le waypoint
-            lat = abs(ux * oy - uy * ox)
-            if lat <= half:
-                return True
-        return False
+    def _lat_overlaps_footprint(self, lat):
+        """Chevauchement obstacle (cellule) ↔ empreinte robot sur l’axe latéral path."""
+        cell = self.obst_cell_half
+        o_lo, o_hi = lat - cell, lat + cell
+        r_lo = -self.robot_half_right
+        r_hi = self.robot_half_left
+        return o_lo <= r_hi and o_hi >= r_lo
 
-    def _blocking_side_sign(self):
-        """+1 si obstacles bloquants plutôt à gauche (base +Y), -1 à droite."""
-        if self.odom is None or self.goal is None or not self._obstacles_bl:
-            return 1.0 if (self._avoid_attempts % 2 == 0) else -1.0
-        x, y, yaw = self.odom
-        gx, gy, _ = self.goal
-        dx, dy = gx - x, gy - y
-        dist = math.hypot(dx, dy)
-        if dist < 1e-3:
-            return 1.0
-        c, s = math.cos(yaw), math.sin(yaw)
-        gbx = c * dx + s * dy
-        gby = -s * dx + c * dy
-        ux, uy = gbx / dist, gby / dist
-        stop_along = min(self.obst_stop_x, dist)
-        lat_sum = 0.0
-        n = 0
+    def path_obstacle_ahead(self):
+        """Obstacle sur le segment robot → prochain waypoint (pas tout le +X robot).
+
+        Pendant un demi-tour, le corps peut faire face à un mur sans que le
+        waypoint soit bloqué : on ne freine que si un cluster est sur la trajectoire.
+        Empreinte asymétrique (boîte gauche 43 cm).
+        """
+        if not self.obstacle_stop or not self._obstacles_bl:
+            return False
+        frame = self._path_frame()
+        if frame is None:
+            return False
+        ux, uy, stop_along = frame
+
         for ox, oy in self._obstacles_bl:
             along = ox * ux + oy * uy
             if along < self.obst_x_min or along > stop_along:
                 continue
             lat = ux * oy - uy * ox
-            if abs(lat) <= self.obst_stop_y * 1.5:
-                lat_sum += lat
-                n += 1
-        if n == 0:
-            return 1.0 if (self._avoid_attempts % 2 == 0) else -1.0
-        # Contourner du côté opposé au cluster
-        return -1.0 if lat_sum >= 0.0 else 1.0
+            if self._lat_overlaps_footprint(lat):
+                return True
+        return False
+
+    def _blocking_cluster_lat(self):
+        """Emprise latérale des obstacles qui chevauchent (ou frôlent) l’empreinte."""
+        frame = self._path_frame()
+        if frame is None or not self._obstacles_bl:
+            return None
+        ux, uy, stop_along = frame
+        lats = []
+        # Uniquement le blob sur la trajectoire (+ petite marge), pas tout le couloir
+        pad = max(self.robot_half_left, self.robot_half_right) + self.avoid_margin
+        for ox, oy in self._obstacles_bl:
+            along = ox * ux + oy * uy
+            if along < self.obst_x_min or along > stop_along:
+                continue
+            lat = ux * oy - uy * ox
+            if abs(lat) <= pad or self._lat_overlaps_footprint(lat):
+                lats.append(lat)
+        if not lats:
+            return None
+        return (min(lats), max(lats), sum(lats) / float(len(lats)))
+
+    def _sidestep_distance(self, side, include_prev=True):
+        """Distance latérale (m) perpendiculaire au path pour dégager l’obstacle.
+
+        side > 0 → gauche du path (sens +lat) ; side < 0 → droite.
+        """
+        margin = self.avoid_margin
+        cell = self.obst_cell_half
+        cluster = self._blocking_cluster_lat()
+        if cluster is None:
+            return self.robot_half_left + self.robot_half_right + margin
+
+        lat_min, lat_max, _ = cluster
+        lat_min -= cell
+        lat_max += cell
+
+        if side > 0:
+            # translation +lat : lat' = lat - D → lat_max - D <= -half_right - margin
+            d = lat_max + self.robot_half_right + margin
+        else:
+            # translation -lat : lat' = lat + D → lat_min + D >= half_left + margin
+            d = self.robot_half_left + margin - lat_min
+
+        if include_prev and self._avoid_attempts >= 2 and self._avoid_side_dist > 0.0:
+            d += self._avoid_side_dist
+
+        return max(0.20, float(d))
+
+    def _blocking_side_sign(self):
+        """Choisit le côté qui demande le moins de décalage (boîte gauche → souvent droite)."""
+        d_left = self._sidestep_distance(1.0, include_prev=False)
+        d_right = self._sidestep_distance(-1.0, include_prev=False)
+        # En cas d’égalité, préférer la droite (demi-largeur 0.20 vs 0.43)
+        if d_right <= d_left:
+            return -1.0
+        return 1.0
+
+    def _sidestep_duration(self, dist):
+        vy = max(0.05, abs(self.avoid_vy))
+        t = dist / vy
+        return max(self.avoid_side_min_sec, min(self.avoid_side_max_sec, t))
+
+    def _path_basis_cmd(self, v_along, v_lat):
+        """(vx, vy) base_link pour vitesses along/lat du segment robot→waypoint."""
+        frame = self._path_frame()
+        if frame is None:
+            # fallback : suppose path ≈ +X robot
+            return (float(v_along), float(v_lat), 0.0)
+        ux, uy, _ = frame
+        # left (+lat) = (-uy, ux) dans base_link
+        lx, ly = -uy, ux
+        vx = v_along * ux + v_lat * lx
+        vy = v_along * uy + v_lat * ly
+        return (float(vx), float(vy), 0.0)
 
     def _start_avoidance(self, now):
         self._avoid_attempts += 1
-        # Alterne le côté si plusieurs tentatives
         side = self._blocking_side_sign()
         if self._avoid_attempts % 2 == 0:
             side = -side
         self._avoid_side = side
-        # 1ʳᵉ tentative = 1 sidestep ; retry côté opposé = 2× pour vraiment
-        # basculer de l’autre côté (compenser le décalage précédent).
-        self._avoid_side_scale = 2.0 if self._avoid_attempts >= 2 else 1.0
+        dist = self._sidestep_distance(side, include_prev=True)
+        self._avoid_side_dist = dist
+        self._avoid_side_dur = self._sidestep_duration(dist)
         self._avoid_phase = "back"
         self._avoid_until = now + self.avoid_back_sec
         self._paused_obst = False
         self._pause_since = None
+        cluster = self._blocking_cluster_lat()
+        span = (
+            "%.2f..%.2f" % (cluster[0], cluster[1]) if cluster is not None else "?"
+        )
         self.set_status(
-            "avoid_start side=%s attempt=%d side_scale=%.0fx"
+            "avoid_start side=%s attempt=%d dist=%.2fm t=%.1fs span=%s"
             % (
                 "left" if side > 0 else "right",
                 self._avoid_attempts,
-                self._avoid_side_scale,
+                dist,
+                self._avoid_side_dur,
+                span,
             )
         )
 
@@ -413,34 +502,42 @@ class PathFollower(Node):
         self._arm_current_waypoint()
 
     def _avoid_step(self, now):
-        """Séquence : recul → sidestep → avance, puis retarget waypoint proche."""
+        """Séquence : recul → sidestep → avance, dans le repère du path (pas ±Y robot)."""
         if self._avoid_phase is None:
             return None
         if now >= self._avoid_until:
             if self._avoid_phase == "back":
                 self._avoid_phase = "side"
-                # Retry côté opposé : 2× la durée pour bien passer de l’autre côté
-                side_t = self.avoid_side_sec * max(1.0, self._avoid_side_scale)
+                side_t = self._avoid_side_dur
                 self._avoid_until = now + side_t
                 self.set_status(
-                    "avoid_side scale=%.0fx t=%.1fs"
-                    % (self._avoid_side_scale, side_t)
+                    "avoid_side dist=%.2fm t=%.1fs" % (self._avoid_side_dist, side_t)
                 )
             elif self._avoid_phase == "side":
-                self._avoid_phase = "forward"
-                self._avoid_until = now + self.avoid_fwd_sec
-                self.set_status("avoid_forward")
+                # Si encore bloqué après le décalage : prolonger un peu le sidestep
+                if self.path_obstacle_ahead() and self._avoid_side_dist < 2.5:
+                    extra = min(1.2, self._sidestep_duration(0.35))
+                    self._avoid_side_dist += 0.35
+                    self._avoid_until = now + extra
+                    self.set_status(
+                        "avoid_side_extend +0.35m t=%.1fs" % extra
+                    )
+                else:
+                    self._avoid_phase = "forward"
+                    self._avoid_until = now + self.avoid_fwd_sec
+                    self.set_status("avoid_forward")
             else:
                 self._avoid_phase = None
                 self._retarget_nearest_waypoint_after()
                 return (0.0, 0.0, 0.0)
 
+        side_v = self._avoid_side * self.avoid_vy
         if self._avoid_phase == "back":
-            return (-self.avoid_vx, 0.0, 0.0)
+            return self._path_basis_cmd(-self.avoid_vx, 0.0)
         if self._avoid_phase == "side":
-            return (0.0, self._avoid_side * self.avoid_vy, 0.0)
+            return self._path_basis_cmd(0.0, side_v)
         if self._avoid_phase == "forward":
-            return (self.avoid_vx, self._avoid_side * self.avoid_vy * 0.35, 0.0)
+            return self._path_basis_cmd(self.avoid_vx, side_v * 0.35)
         return (0.0, 0.0, 0.0)
 
     def on_cmd_vel(self, msg):
@@ -753,6 +850,20 @@ class PathFollower(Node):
         # Path arrived while standing up: arm when ready.
         if self.waypoints and self.goal is None and self.wp_index < len(self.waypoints):
             self._arm_current_waypoint()
+
+        # Pick / approach / séquence bras : laisser la main, garder le path
+        if self._pick_busy:
+            if self.was_moving:
+                self.send("stop_move")
+                self.was_moving = False
+            if self._avoid_phase is not None:
+                self._avoid_phase = None
+            if not self._pick_hold_logged:
+                self._pick_hold_logged = True
+                self.set_status("patrol_hold_for_pick")
+            if self.goal is not None:
+                self.goal_start = now  # ne pas timeout pendant le pick
+            return
 
         # Évitement en cours (ne pas interrompre par le frein)
         if self._avoid_phase is not None and self.goal is not None:

@@ -64,6 +64,19 @@ POSES = {
 # Remontée = 1 seule consigne J1 (pas 40→36→35 : ça faisait des à-coups / allers-retours).
 REMONTE_J1 = 35.0
 
+# Après RecoveryStand : déposer sur le côté (J0 négatif = côté opposé au grab).
+# Transit AU-DESSUS du panier (pas devant à hauteur rim), puis plongée PLACE2.
+# J1↓ = plus haut ; J2↑ = plus haut. PLACE_OVER doit être plus haut que PLACE2.
+PLACE_OVER_J1 = -13.4  # transit 7→8b (au-dessus panier)
+PLACE_OVER_J2 = -14.7  # transit 7→8b
+PLACE_PRE_J1 = PLACE_OVER_J1  # alias (anciens appels / logs)
+# step1 = tourner J0 en hauteur ; step2 = plongée dépôt.
+PLACE_J0 = -100.0
+PLACE2 = [-100.0, 18.0, 22.6, 12.6, 50.4, -18.1, -17.0]
+# Avant reset HOME : lever l’épaule pour ne pas cogner le Hesai.
+RESET_J1_CLEAR = -5.0
+POSES["place2"] = list(PLACE2)
+
 
 def validate_pose(name, pose):
     if len(pose) != 7:
@@ -224,10 +237,97 @@ class BrasSequenceV2(Node):
         while rclpy.ok() and time.time() - t0 < seconds:
             rclpy.spin_once(self, timeout_sec=0.1)
 
-    def err_arm(self, target):
+    def err_arm(self, target, j1_ascend=None, j2_ascend=None):
+        """Erreur max J0..J5. Si ascend : un dépassement vers le HAUT compte comme OK.
+
+        J1 : plus petit = plus haut (HOME≈-87, grab≈+90)
+        J2 : plus grand = plus haut (HOME≈+90, grab≈-90)
+        → évite les sur-corrections qui redescendent après une remonte.
+        """
         if self.current_angles is None:
             return 999.0
-        return max(abs(self.current_angles[i] - target[i]) for i in range(6))
+        errs = []
+        for i in range(6):
+            cur = self.current_angles[i]
+            tgt = target[i]
+            e = abs(cur - tgt)
+            if i == 1 and j1_ascend and cur < tgt:
+                e = 0.0  # déjà plus haut que la cible
+            elif i == 2 and j2_ascend and cur > tgt:
+                e = 0.0
+            errs.append(e)
+        return max(errs)
+
+    def _prefer_up_cmd(self, target, j1_ascend, j2_ascend):
+        """Consigne sans redescendre J1/J2 si déjà plus hauts que la cible."""
+        cmd = [clamp_angle(i, target[i]) for i in range(7)]
+        cur = self.current_angles
+        if j1_ascend and cur[1] < cmd[1]:
+            cmd[1] = clamp_angle(1, cur[1])
+        if j2_ascend and cur[2] > cmd[2]:
+            cmd[2] = clamp_angle(2, cur[2])
+        return cmd
+
+    def move_j0_only(
+        self, j0_target, hold6=None, j1_hold=None, j2_hold=None, timeout=10.0
+    ):
+        """Tourne uniquement J0 ; reste du bras figé (comme remonte J1).
+
+        j1_hold / j2_hold: hauteur transit (au-dessus panier), pas le feedback grab.
+        """
+        if self.current_angles is None:
+            raise RuntimeError("pas de feedback bras")
+        arm = [clamp_angle(i, self.current_angles[i]) for i in range(6)]
+        j0 = clamp_angle(0, j0_target)
+        if j1_hold is not None:
+            # J1↓ = plus haut : ne jamais figer plus bas que la hauteur demandée
+            arm[1] = clamp_angle(1, min(arm[1], float(j1_hold)))
+        if j2_hold is not None:
+            # J2↑ = plus haut : ne jamais figer plus bas que la hauteur demandée
+            arm[2] = clamp_angle(2, max(arm[2], float(j2_hold)))
+        j6 = (
+            clamp_angle(6, hold6)
+            if hold6 is not None
+            else clamp_angle(6, self.current_angles[6])
+        )
+        pose = list(arm)
+        pose[0] = j0
+        pose.append(j6)
+        validate_pose("place_j0", pose)
+        print(
+            "J0 only → %.1f (start=%.1f) · J1=%.1f J2=%.1f figés"
+            % (j0, self.current_angles[0], pose[1], pose[2])
+        )
+        # Gros ΔJ0 : staged via move_to_staged sur cette pose
+        self.move_to_staged(
+            "place_j0", pose, max_step=MOVE_MAX_STEP, max_tries=8, must_arrive=True
+        )
+
+    def raise_over_basket(self, j1=PLACE_OVER_J1, j2=PLACE_OVER_J2, hold6=None):
+        """Passe au-dessus du panier (J1+J2) avant le swing J0 / la plongée."""
+        if self.current_angles is None:
+            raise RuntimeError("pas de feedback bras")
+        pose = [clamp_angle(i, self.current_angles[i]) for i in range(6)]
+        pose[1] = clamp_angle(1, j1)
+        pose[2] = clamp_angle(2, j2)
+        j6 = (
+            clamp_angle(6, hold6)
+            if hold6 is not None
+            else clamp_angle(6, self.current_angles[6])
+        )
+        pose.append(j6)
+        validate_pose("place_over", pose)
+        print(
+            "place_over → J1=%.1f J2=%.1f (au-dessus panier)" % (pose[1], pose[2])
+        )
+        self.move_to_staged(
+            "place_over",
+            pose,
+            max_step=MOVE_MAX_STEP,
+            max_tries=8,
+            must_arrive=True,
+            prefer_up=True,
+        )
 
     def remonte_j1_only(self, j1_target=REMONTE_J1, hold6=None, timeout=8.0):
         """Lève uniquement J1 ; J0/J2..J5 figés. Pas d'enable forcé / pas de multi-steps."""
@@ -251,34 +351,52 @@ class BrasSequenceV2(Node):
         self.publish_pose(pose)
         t0 = time.time()
         last_pub = t0
+        # Serré : TOLERANCE=10° laissait sortir ~10° trop bas (J1 trop grand),
+        # puis move_j0 figeait cette hauteur → bras "beaucoup baissé" vers le panier.
+        settle = 2.0
         while rclpy.ok() and time.time() - t0 < timeout:
             self.spin_sleep(0.25)
-            err = abs(self.current_angles[1] - j1)
-            print("  J1=%.1f · err=%.1f" % (self.current_angles[1], err))
-            if err <= TOLERANCE:
-                print("  J1 OK")
+            cur1 = self.current_angles[1]
+            # Remonte : OK seulement si à la cible ou déjà plus haut (J1 plus petit)
+            if cur1 <= j1 + settle:
+                print("  J1=%.1f · OK (prefer up, cible=%.1f)" % (cur1, j1))
                 break
-            # re-pub rare, même consigne — pas de nouvelle cible / pas d'enable
+            err = cur1 - j1
+            print("  J1=%.1f · encore trop bas Δ=%.1f" % (cur1, err))
             now = time.time()
             if now - last_pub >= POSE_SETTLE:
                 self.publish_pose(pose)
                 last_pub = now
+        else:
+            print(
+                "  ! remonte timeout · J1=%.1f cible=%.1f"
+                % (self.current_angles[1], j1)
+            )
         print(
             "OK remonte · "
             + " ".join("%6.1f" % x for x in self.current_angles)
         )
 
     def _j6_cmd(self, target_j6):
-        if self.gripper_hold_deg is None:
-            return clamp_angle(6, target_j6)
-        return clamp_angle(
-            6, min(float(self.gripper_hold_deg), float(target_j6))
-        )
+        # Pendant la prise : ne jamais rouvrir (même si la pose cible a un J6 plus ouvert).
+        # Bug vu vers le panier : PLACE2 J6=-17 + hold plus faible → min() ouvrait la pince.
+        if self.gripper_hold_deg is not None:
+            return clamp_angle(6, float(self.gripper_hold_deg))
+        return clamp_angle(6, target_j6)
 
-    def move_to(self, name, target, max_tries=10, must_arrive=True, force_enable=False):
+    def move_to(
+        self,
+        name,
+        target,
+        max_tries=10,
+        must_arrive=True,
+        force_enable=False,
+        prefer_up=False,
+    ):
         """
         Une seule consigne cible, répétée jusqu'à arriver (ou max_tries).
         force_enable seulement après StandDown — sinon ça coupe la trajectoire.
+        prefer_up=True uniquement en remonte/HOME — jamais en grab bas ni pose panier.
         """
         print("\n---- %s ----" % name)
         target = [clamp_angle(i, target[i]) for i in range(7)]
@@ -291,21 +409,37 @@ class BrasSequenceV2(Node):
         if force_enable:
             self.spin_sleep(0.5)
 
+        j1_ascend = bool(prefer_up) and target[1] < self.current_angles[1]
+        j2_ascend = bool(prefer_up) and target[2] > self.current_angles[2]
+        if prefer_up:
+            print("  prefer-up ON (remontée/HOME)")
+
         for k in range(1, max_tries + 1):
             rclpy.spin_once(self, timeout_sec=0.05)
-            err = self.err_arm(target)
+            err = self.err_arm(target, j1_ascend=j1_ascend, j2_ascend=j2_ascend)
             j6 = "%.1f" % self._raw_angles[6] if self._raw_angles else "?"
             print(
-                "  try %d/%d · err=%.1f° · J1=%.1f J6=%s"
-                % (k, max_tries, err, self.current_angles[1], j6)
+                "  try %d/%d · err=%.1f° · J1=%.1f J2=%.1f J6=%s"
+                % (
+                    k,
+                    max_tries,
+                    err,
+                    self.current_angles[1],
+                    self.current_angles[2],
+                    j6,
+                )
             )
             if err <= TOLERANCE:
                 print("  arrivé")
                 break
-            self.publish_pose(target)
+            if prefer_up:
+                cmd = self._prefer_up_cmd(target, j1_ascend, j2_ascend)
+            else:
+                cmd = target
+            self.publish_pose(cmd)
             self.spin_sleep(POSE_SETTLE)
         else:
-            err = self.err_arm(target)
+            err = self.err_arm(target, j1_ascend=j1_ascend, j2_ascend=j2_ascend)
             print(
                 "  ! pas assez proche (err=%.1f°) · "
                 % err
@@ -321,25 +455,53 @@ class BrasSequenceV2(Node):
             + " ".join("%6.1f" % x for x in self.current_angles)
         )
 
-    def move_to_staged(self, name, target, max_step=MOVE_MAX_STEP, max_tries=8, must_arrive=True):
-        """Découpe les gros sauts (surtout J1 HOME→bas) en paliers ≤ max_step."""
+    def move_to_staged(
+        self,
+        name,
+        target,
+        max_step=MOVE_MAX_STEP,
+        max_tries=8,
+        must_arrive=True,
+        prefer_up=False,
+    ):
+        """Découpe les gros sauts (surtout J1 HOME→bas) en paliers ≤ max_step.
+
+        prefer_up=False par défaut : grab bas + pose panier restent précis
+        (pas de sur-correction vers le haut).
+        """
         target = [clamp_angle(i, target[i]) for i in range(7)]
         target[6] = self._j6_cmd(target[6])
         validate_pose(name, target)
         if self.current_angles is None:
             raise RuntimeError("pas de feedback bras")
 
+        j1_ascend = bool(prefer_up) and target[1] < self.current_angles[1]
+        j2_ascend = bool(prefer_up) and target[2] > self.current_angles[2]
         stage = 0
         while rclpy.ok():
             cur = [clamp_angle(i, self.current_angles[i]) for i in range(6)]
+            err_now = self.err_arm(
+                target, j1_ascend=j1_ascend, j2_ascend=j2_ascend
+            )
+            if err_now <= TOLERANCE:
+                print("staged %s déjà proche (err=%.1f°)" % (name, err_now))
+                break
             deltas = [target[i] - cur[i] for i in range(6)]
+            if j1_ascend and cur[1] < target[1]:
+                deltas[1] = 0.0
+            if j2_ascend and cur[2] > target[2]:
+                deltas[2] = 0.0
             max_d = max(abs(d) for d in deltas)
             if max_d <= TOLERANCE:
-                print("staged %s déjà proche (err=%.1f°)" % (name, max_d))
+                print("staged %s OK (err=%.1f°)" % (name, err_now))
                 break
             if max_d <= max_step:
                 self.move_to(
-                    name, target, max_tries=max_tries, must_arrive=must_arrive
+                    name,
+                    target,
+                    max_tries=max_tries,
+                    must_arrive=must_arrive,
+                    prefer_up=prefer_up,
                 )
                 break
             scale = max_step / max_d
@@ -347,14 +509,15 @@ class BrasSequenceV2(Node):
             inter.append(target[6])
             stage += 1
             print(
-                "\n[staged %s #%d] maxΔ=%.1f° → J1 %.1f→%.1f"
-                % (name, stage, max_d, cur[1], inter[1])
+                "\n[staged %s #%d] maxΔ=%.1f° → J1 %.1f→%.1f J2 %.1f→%.1f"
+                % (name, stage, max_d, cur[1], inter[1], cur[2], inter[2])
             )
             self.move_to(
                 "%s_s%d" % (name, stage),
                 inter,
                 max_tries=max_tries,
                 must_arrive=False,
+                prefer_up=prefer_up,
             )
 
     def open_gripper_max(self, target=GRIPPER_OPEN, tries=GRIPPER_OPEN_TRIES):
@@ -475,8 +638,18 @@ def main():
         try:
             node.wait_connected()
             node.gripper_hold_deg = None
+            print("\n[home] clear lidar : J1 → %.1f" % RESET_J1_CLEAR)
+            node.remonte_j1_only(j1_target=RESET_J1_CLEAR, hold6=None)
+            node.spin_sleep(0.3)
             print("\n[home] pose départ")
-            node.move_to("home", POSES["home"], max_tries=10, must_arrive=False)
+            node.move_to_staged(
+                "home",
+                POSES["home"],
+                max_step=MOVE_MAX_STEP,
+                max_tries=10,
+                must_arrive=False,
+                prefer_up=True,
+            )
             node.spin_sleep(0.5)
             print("\n===== HOME OK (bras en couple) =====\n")
         except KeyboardInterrupt:
@@ -568,8 +741,61 @@ def main():
         if lie:
             print("\n[7] Remonter le chien (bras tenu)")
             node.go2_stand_up()
+            node.ensure_enable(force=True)
+            node.spin_sleep(0.5)
 
-        print("\n===== SEQUENCE TERMINEE (bras toujours en couple) =====\n")
+        # 8) Déposer : d'abord AU-DESSUS du panier, swing J0, puis plongée PLACE2
+        print(
+            "\n[8a] Au-dessus panier : J1 → %.1f · J2 → %.1f"
+            % (PLACE_OVER_J1, PLACE_OVER_J2)
+        )
+        node.raise_over_basket(
+            j1=PLACE_OVER_J1, j2=PLACE_OVER_J2, hold6=node.gripper_hold_deg
+        )
+        node.spin_sleep(0.3)
+        print(
+            "\n[8b] Swing J0 → %.1f (hauteur tenue J1=%.1f J2=%.1f)"
+            % (PLACE_J0, PLACE_OVER_J1, PLACE_OVER_J2)
+        )
+        node.move_j0_only(
+            PLACE_J0,
+            hold6=node.gripper_hold_deg,
+            j1_hold=PLACE_OVER_J1,
+            j2_hold=PLACE_OVER_J2,
+        )
+        print("\n[8c] Plongée place2 (dépose)")
+        place2 = list(PLACE2)
+        if node.gripper_hold_deg is not None:
+            place2[6] = clamp_angle(6, node.gripper_hold_deg)
+        node.move_to_staged(
+            "place2",
+            place2,
+            max_step=MOVE_MAX_STEP,
+            max_tries=8,
+            must_arrive=True,
+            prefer_up=False,  # plongée : autoriser J1/J2 à descendre depuis OVER
+        )
+        print("\n[8d] Ouvrir pince (lâcher)")
+        node.gripper_hold_deg = None
+        print("  →", node.open_gripper_max(target=GRIPPER_OPEN))
+        node.spin_sleep(0.5)
+
+        # 9) Reset HOME — lever J1 d’abord pour ne pas cogner le lidar
+        print("\n[9a] Clear lidar : J1 → %.1f" % RESET_J1_CLEAR)
+        node.remonte_j1_only(j1_target=RESET_J1_CLEAR, hold6=None)
+        node.spin_sleep(0.3)
+        print("\n[9b] Reset HOME")
+        node.move_to_staged(
+            "home",
+            POSES["home"],
+            max_step=MOVE_MAX_STEP,
+            max_tries=10,
+            must_arrive=False,
+            prefer_up=True,
+        )
+        node.spin_sleep(0.5)
+
+        print("\n===== SEQUENCE TERMINEE (dépose + HOME, bras en couple) =====\n")
 
     except KeyboardInterrupt:
         print("\nARRET")

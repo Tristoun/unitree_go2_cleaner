@@ -28,10 +28,11 @@ from rclpy.qos import (
     HistoryPolicy,
     QoSProfile,
     ReliabilityPolicy,
+    qos_profile_sensor_data,
 )
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
-from std_msgs.msg import Bool, String
+from std_msgs.msg import Bool, Float64MultiArray, String
 
 try:
     from unitree_api.msg import Request
@@ -50,6 +51,10 @@ SPORT_API = {
     "sit": 1009,
     "rise_sit": 1010,
 }
+
+# Pose HOME (d1_sequence_v2) — skip reset si déjà proche
+HOME_DEG = [0.6, -87.4, 90.0, 3.1, 11.9, -5.6, 17.0]
+HOME_TOL_DEG = 12.0
 
 
 def clamp(value, limit):
@@ -93,10 +98,12 @@ class ApproachPick(Node):
         rate_hz = float(p("rate_hz", 20.0).value)
 
         # Desired object pose in base_link once parked.
-        # Chien juste à GAUCHE de l'objet → objet devant un peu + à droite du corps.
-        # (plus petit reach_x = on avance plus près)
-        self.reach_x = float(p("reach_x", -0.2).value)
-        self.reach_y = float(p("reach_y", -1.0).value)
+        # Bras grab à droite → objet en base -Y. reach_y = cible préférée si trop centré.
+        # Si l'objet est déjà assez à droite (y <= reach_y_min), on ne crab pas plus à gauche.
+        self.reach_x = float(p("reach_x", 0.11).value)
+        self.reach_y = float(p("reach_y", -0.45).value)
+        # Déjà assez à droite (un peu avant la cible) → pas de crab supplémentaire
+        self.reach_y_min = float(p("reach_y_min", -0.35).value)
         self.cam_tx = float(p("cam_tx", 0.30).value)
         self.cam_ty = float(p("cam_ty", 0.0).value)
         self.cam_tz = float(p("cam_tz", 0.08).value)
@@ -106,7 +113,7 @@ class ApproachPick(Node):
         self.g_max_vz = float(p("goal_max_vz", 0.55).value)
         self.kp_lin = float(p("kp_lin", 1.0).value)
         self.kp_ang = float(p("kp_ang", 1.5).value)
-        self.pos_tol = float(p("pos_tol", 0.10).value)
+        self.pos_tol = float(p("pos_tol", 0.05).value)
         self.yaw_tol = float(p("yaw_tol", 0.18).value)
         self.near_dist = float(p("near_dist", 0.50).value)
         self.turn_first = float(p("turn_first", 0.55).value)
@@ -136,6 +143,7 @@ class ApproachPick(Node):
 
         self.pub = self.create_publisher(Request, "/api/sport/request", 10)
         self.status_pub = self.create_publisher(String, "/go2/pick_status", 10)
+        self.busy_pub = self.create_publisher(Bool, "/go2/pick_busy", 10)
         self.cmd_vel_pub = self.create_publisher(Twist, "/go2/approach_cmd_vel", 10)
 
         odom_qos = QoSProfile(
@@ -147,11 +155,20 @@ class ApproachPick(Node):
         self.create_subscription(Odometry, self.odom_topic, self.on_odom, odom_qos)
         self.create_subscription(String, "/go2_cmd", self.on_go2_cmd, 10)
         self.create_subscription(Bool, "/go2/arm_reset", self.on_arm_reset, 10)
+        # Même QoS que d1_bridge (BEST_EFFORT) sinon pas de FB → skip reset à tort
+        self.create_subscription(
+            Float64MultiArray,
+            "/d1/joint_degrees",
+            self.on_arm_fb,
+            qos_profile_sensor_data,
+        )
 
         self.odom = None
         self.odom_time = 0.0
         self.enabled = False
         self.was_moving = False
+        self._arm_deg = None
+        self._arm_deg_time = 0.0
 
         self.sequence = []
         self.seq_idx = 0
@@ -162,6 +179,7 @@ class ApproachPick(Node):
         self.goal_start = 0.0
         self.busy = False
         self._arm_proc = None
+        self._pick_busy_msg = False
 
         self._udp_lock = threading.Lock()
         self._udp_pending = None
@@ -186,10 +204,25 @@ class ApproachPick(Node):
         if self.auto_stand:
             self.start_stand_sequence()
         elif self.reset_arm_on_start:
-            self.reset_arm_on_start = False
-            self._start_home_sequence()
+            # Attendre un peu le feedback bras pour skip si déjà HOME
+            self._pending_boot_home = True
+            self._boot_home_deadline = time.monotonic() + 2.0
         else:
             self.enabled = True
+
+    def on_arm_fb(self, msg):
+        if len(msg.data) < 7:
+            return
+        self._arm_deg = [float(x) for x in msg.data[:7]]
+        self._arm_deg_time = time.monotonic()
+
+    def _arm_already_home(self):
+        if self._arm_deg is None:
+            return False
+        if time.monotonic() - self._arm_deg_time > 1.5:
+            return False
+        err = max(abs(self._arm_deg[i] - HOME_DEG[i]) for i in range(6))
+        return err <= HOME_TOL_DEG
 
     def send(self, api_name, params=None):
         msg = Request()
@@ -211,6 +244,13 @@ class ApproachPick(Node):
         except OSError:
             pass
 
+    def _set_pick_busy(self, busy):
+        busy = bool(busy)
+        if busy == self._pick_busy_msg:
+            return
+        self._pick_busy_msg = busy
+        self.busy_pub.publish(Bool(data=busy))
+
     def start_stand_sequence(self):
         self.cancel_goal("canceled")
         self.enabled = False
@@ -225,6 +265,9 @@ class ApproachPick(Node):
         self.goal = None
         self.phase = None
         self.busy = False
+        # Ne libère le hold patrouille que si le bras n'est pas en cours
+        if self._arm_proc is None or self._arm_proc.poll() is not None:
+            self._set_pick_busy(False)
         if had and status:
             self.set_status(status)
 
@@ -353,9 +396,15 @@ class ApproachPick(Node):
                 cx, cy, cz, self.cam_tx, self.cam_ty, self.cam_tz
             )
 
-        # Relative motion in base: put object at (reach_x, reach_y).
+        # Parking latéral adaptatif (évite d'aller à gauche quand l'objet est déjà à droite).
+        # - objet déjà assez à droite (by <= reach_y_min) → garder by
+        # - sinon viser reach_y (typ. -1.0) pour placer le chien à gauche de l'objet
+        if by <= self.reach_y_min:
+            by_target = by
+        else:
+            by_target = self.reach_y
         dx_b = bx - self.reach_x
-        dy_b = by - self.reach_y
+        dy_b = by - by_target
         ox, oy, oyaw = self.odom
         c, s = math.cos(oyaw), math.sin(oyaw)
         gx = ox + c * dx_b - s * dy_b
@@ -367,6 +416,8 @@ class ApproachPick(Node):
             self.set_status("rejected_far dist=%.2f" % dist)
             return
 
+        # Hold patrouille AVANT tout Move (évite conflit sport)
+        self._set_pick_busy(True)
         # Ré-asser balance avant Move (sinon Go2 ignore parfois la loco).
         self.send("balance_stand")
         self.goal = (gx, gy, None)
@@ -375,8 +426,8 @@ class ApproachPick(Node):
         self.busy = True
         self.set_status(
             "approaching label=%s conf=%.2f dist=%.2f obj_base=(%.2f,%.2f) "
-            "delta=(%.2f,%.2f)"
-            % (label, conf, dist, bx, by, dx_b, dy_b)
+            "y_target=%.2f delta=(%.2f,%.2f)"
+            % (label, conf, dist, bx, by, by_target, dx_b, dy_b)
         )
 
     def odom_is_fresh(self, now):
@@ -446,7 +497,9 @@ class ApproachPick(Node):
         if not os.path.isfile(script):
             self.set_status("sequence_missing %s" % script)
             self.busy = False
+            self._set_pick_busy(False)
             return
+        self._set_pick_busy(True)
         self.set_status(status)
         self.enabled = False  # freeze Move while arm runs
         cmd = ["python3", script] + list(extra_args or [])
@@ -459,14 +512,21 @@ class ApproachPick(Node):
             self.set_status("sequence_fail %s" % exc)
             self.busy = False
             self.enabled = True
+            self._set_pick_busy(False)
             return
-        # Poll from timer
-        self._arm_deadline = time.monotonic() + 180.0
+        # Poll from timer — dépose+HOME inclus dans d1_sequence_v2
+        self._arm_deadline = time.monotonic() + 300.0
 
     def _start_home_sequence(self):
-        """Annule l'approche et ramène le bras à la pose départ."""
+        """Annule l'approche et ramène le bras à la pose départ (skip si déjà HOME)."""
         if self._arm_proc is not None and self._arm_proc.poll() is None:
             self.set_status("busy_arm")
+            return
+        if self._arm_already_home():
+            self.set_status("arm_already_home — skip reset")
+            self.busy = False
+            self.enabled = True
+            self._set_pick_busy(False)
             return
         self.cancel_goal("canceled_for_home")
         if self.was_moving:
@@ -489,12 +549,13 @@ class ApproachPick(Node):
                 self._arm_proc = None
                 self.busy = False
                 self.enabled = True
+                self._set_pick_busy(False)
             return
         self._arm_proc = None
         self.busy = False
         self.enabled = True
+        self._set_pick_busy(False)
         if ret == 0:
-            # Distinguish home vs grab via last status prefix is overkill — generic OK.
             self.set_status("sequence_done")
         else:
             self.set_status("sequence_exit %d" % ret)
@@ -503,6 +564,22 @@ class ApproachPick(Node):
         self._drain_udp()
         now = time.monotonic()
         self._poll_arm(now)
+
+        # Boot : skip reset seulement si FB dit déjà HOME ; sinon reset (même sans FB)
+        if getattr(self, "_pending_boot_home", False):
+            ready = self._arm_deg is not None or now >= self._boot_home_deadline
+            if ready:
+                self._pending_boot_home = False
+                self.reset_arm_on_start = False
+                if self._arm_already_home():
+                    self.set_status("arm_already_home — skip boot reset")
+                    self.enabled = True
+                    self._set_pick_busy(False)
+                else:
+                    if self._arm_deg is None:
+                        self.set_status("arm_fb_missing — boot reset anyway")
+                    self._start_home_sequence()
+            return
 
         if self.seq_idx < len(self.sequence):
             name, duration = self.sequence[self.seq_idx]
