@@ -13,18 +13,36 @@ Usage :
 import argparse
 import json
 import math
+import socket
 import time
 
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import (
+    DurabilityPolicy,
+    HistoryPolicy,
+    QoSProfile,
+    ReliabilityPolicy,
+    qos_profile_sensor_data,
+)
+from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import Float64MultiArray
-from std_srvs.srv import SetBool
+from std_srvs.srv import SetBool, Trigger
 
 try:
     from unitree_api.msg import Request
 except ImportError:
     from unitree_go.msg import Request
+
+# Clustering pick (même ws) — fallback si package non sourcé
+try:
+    from go2_obstacles.pick_cluster import detect_pick_object, j0_from_base_xy
+    from go2_obstacles.obstacle_node import _unpack_xyz, _yaw_rot
+except ImportError:
+    detect_pick_object = None
+    j0_from_base_xy = None
+    _unpack_xyz = None
+    _yaw_rot = None
 
 
 MIN_ANGLE = [-135.0, -90.0, -90.0, -135.0, -90.0, -135.0, -20.0]
@@ -77,6 +95,22 @@ PLACE2 = [-100.0, 18.0, 22.6, 12.6, 50.4, -18.1, -17.0]
 RESET_J1_CLEAR = -5.0
 POSES["place2"] = list(PLACE2)
 
+# Lidar pick (accroupi) — extrinsics Hesai ≈ robot.launch / obstacle_node
+LIDAR_X, LIDAR_Y, LIDAR_Z = 0.10, 0.0, 0.22
+LIDAR_YAW = 1.57079632679
+LIDAR_RANGE_MIN = 0.35
+ARM_BASE_X, ARM_BASE_Y = 0.0, 0.0
+# Hesai voit le sac ~J0 atan2≈68° ; grab réel demande plus loin
+J0_OFFSET_DEG = 25.0
+# Plancher bas : ne doit pas écraser atan2+offset (sinon tout finit à 90)
+J0_MIN_RIGHT = 75.0
+LIDAR_PICK_TIMEOUT = 3.0
+ENABLE_LIDAR_PICK = True
+# Miroir UDP pick → PC (même ports que go2_obstacles)
+PICK_UDP_HOST = "192.168.23.74"
+PICK_UDP_PORT = 5012
+PICK_UDP_PORT_UI = 5013
+
 
 def validate_pose(name, pose):
     if len(pose) != 7:
@@ -115,6 +149,18 @@ class BrasSequenceV2(Node):
         self._powered = False
         self._last_enable = 0.0
         self.gripper_hold_deg = None
+        self._lidar_cloud = None
+        self._lidar_pick = None  # (x,y,z,n) | None
+        cloud_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        self.create_subscription(
+            PointCloud2, "/lidar_points", self._on_lidar_cloud, cloud_qos
+        )
+        self._pick_scan_cli = self.create_client(Trigger, "/go2/lidar_pick_scan")
         self.create_subscription(
             Float64MultiArray,
             "/d1/joint_degrees",
@@ -217,6 +263,188 @@ class BrasSequenceV2(Node):
         time.sleep(4.0)
         self.sport(SPORT_BALANCE_STAND)
         time.sleep(1.0)
+
+    def _on_lidar_cloud(self, msg):
+        self._lidar_cloud = msg
+
+    def _cloud_to_base_points(self, msg):
+        if _unpack_xyz is None or _yaw_rot is None:
+            return []
+        pts = []
+        for x, y, z in _unpack_xyz(msg, stride_pts=2):
+            r = math.sqrt(x * x + y * y + z * z)
+            if r < LIDAR_RANGE_MIN or r > 8.0:
+                continue
+            xr, yr, zr = _yaw_rot(x, y, z, LIDAR_YAW)
+            pts.append((xr + LIDAR_X, yr + LIDAR_Y, zr + LIDAR_Z))
+        return pts
+
+    def lidar_detect_pick(self, timeout=LIDAR_PICK_TIMEOUT, prior_xy=None):
+        """Après StandDown : clustering près du prior cam → (x,y,z,n) ou None."""
+        self._lidar_pick = None
+        self._cam_prior_xy = prior_xy
+
+        # Publie prior pour obstacle_node (service)
+        if prior_xy is not None:
+            try:
+                from geometry_msgs.msg import PoseStamped
+
+                ps = PoseStamped()
+                ps.header.stamp = self.get_clock().now().to_msg()
+                ps.header.frame_id = "base_link"
+                ps.pose.position.x = float(prior_xy[0])
+                ps.pose.position.y = float(prior_xy[1])
+                ps.pose.position.z = 0.12
+                ps.pose.orientation.w = 1.0
+                pub = self.create_publisher(PoseStamped, "/go2/lidar_pick_prior", 10)
+                for _ in range(3):
+                    pub.publish(ps)
+                    rclpy.spin_once(self, timeout_sec=0.05)
+                print(
+                    "  prior cam publié (%.2f, %.2f)" % (prior_xy[0], prior_xy[1])
+                )
+            except Exception as exc:
+                print("  prior pub fail:", exc)
+
+        # 1) Service obstacle_node si dispo (utilise prior souscrit)
+        if self._pick_scan_cli.wait_for_service(timeout_sec=0.5):
+            time.sleep(0.15)  # laisse le prior arriver
+            fut = self._pick_scan_cli.call_async(Trigger.Request())
+            t0 = time.time()
+            while rclpy.ok() and time.time() - t0 < timeout:
+                rclpy.spin_once(self, timeout_sec=0.05)
+                if fut.done():
+                    break
+            try:
+                resp = fut.result()
+            except Exception as exc:
+                print("  lidar service err:", exc)
+                resp = None
+            if resp is not None and resp.success:
+                parts = {}
+                for tok in (resp.message or "").split():
+                    if "=" in tok:
+                        k, v = tok.split("=", 1)
+                        try:
+                            parts[k] = float(v) if k != "n" else int(float(v))
+                        except ValueError:
+                            pass
+                if "x" in parts and "y" in parts:
+                    hit = (
+                        parts["x"],
+                        parts["y"],
+                        parts.get("z", 0.1),
+                        int(parts.get("n", 0)),
+                    )
+                    # Garde-fou : trop loin du prior cam → ignore
+                    if prior_xy is not None:
+                        d = math.hypot(hit[0] - prior_xy[0], hit[1] - prior_xy[1])
+                        # Hesai : sac souvent à y≈-1 vs prior approach ≈-0.45 → OK jusqu'à ~1.0 m
+                        if d > 1.05:
+                            print(
+                                "  lidar service trop loin du prior (d=%.2f) → reject → J0 cam"
+                                % d
+                            )
+                            hit = None
+                        else:
+                            self._lidar_pick = hit
+                            print(
+                                "  lidar service → (%.2f, %.2f, %.2f) n=%d d_prior=%.2f"
+                                % (hit[0], hit[1], hit[2], hit[3], d)
+                            )
+                            return hit
+                    else:
+                        self._lidar_pick = hit
+                        print(
+                            "  lidar service → (%.2f, %.2f, %.2f) n=%d"
+                            % (hit[0], hit[1], hit[2], hit[3])
+                        )
+                        return hit
+
+        # 2) Fallback local /lidar_points ancré prior
+        if detect_pick_object is None:
+            print("  lidar pick: go2_obstacles non importable")
+            self._send_pick_udp(None)
+            return None
+        t0 = time.time()
+        while rclpy.ok() and time.time() - t0 < timeout:
+            rclpy.spin_once(self, timeout_sec=0.05)
+            if self._lidar_cloud is None:
+                continue
+            pts = self._cloud_to_base_points(self._lidar_cloud)
+            hit = detect_pick_object(pts, prior_xy=prior_xy, prior_radius=0.90)
+            if hit is not None:
+                self._lidar_pick = hit
+                print(
+                    "  lidar local → (%.2f, %.2f, %.2f) n=%d"
+                    % (hit[0], hit[1], hit[2], hit[3])
+                )
+                self._send_pick_udp(hit)
+                return hit
+        print("  lidar pick: aucun cluster fiable près du prior → fallback séquence")
+        self._send_pick_udp(None)
+        return None
+
+    def j0_for_pick(self, default_j0=None):
+        """J0 : lidar > prior cam > default BAS1. Séquence toujours lancée."""
+        if default_j0 is None:
+            default_j0 = BAS1[0]
+        if j0_from_base_xy is None:
+            return float(default_j0)
+        if self._lidar_pick is not None:
+            bx, by = self._lidar_pick[0], self._lidar_pick[1]
+            src = "lidar"
+        elif getattr(self, "_cam_prior_xy", None) is not None:
+            bx, by = self._cam_prior_xy
+            src = "cam_prior"
+        else:
+            print("  J0 default=%.1f (pas de lidar ni prior)" % default_j0)
+            return float(default_j0)
+        j0 = j0_from_base_xy(
+            bx,
+            by,
+            arm_x=ARM_BASE_X,
+            arm_y=ARM_BASE_Y,
+            j0_offset_deg=J0_OFFSET_DEG,
+            j0_min_right=J0_MIN_RIGHT,
+        )
+        print(
+            "  J0 %s=%.1f° (obj base %.2f, %.2f) · default=%.1f"
+            % (src, j0, bx, by, default_j0)
+        )
+        return j0
+
+    def _send_pick_udp(self, hit):
+        """Envoie le cluster pick au PC pour markers Foxglove (:5012/:5013)."""
+        now = time.time()
+        sec = int(now)
+        nsec = int((now - sec) * 1e9)
+        payload = {
+            "type": "lidar_pick",
+            "frame_id": "base_link",
+            "stamp_sec": sec,
+            "stamp_nanosec": nsec,
+            "found": hit is not None,
+        }
+        if hit is not None:
+            payload.update(
+                {
+                    "x": float(hit[0]),
+                    "y": float(hit[1]),
+                    "z": float(hit[2]),
+                    "n": int(hit[3]),
+                }
+            )
+        try:
+            raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.sendto(raw, (PICK_UDP_HOST, PICK_UDP_PORT))
+            if PICK_UDP_PORT_UI != PICK_UDP_PORT:
+                sock.sendto(raw, (PICK_UDP_HOST, PICK_UDP_PORT_UI))
+            sock.close()
+            print("  UDP lidar_pick → %s:%d" % (PICK_UDP_HOST, PICK_UDP_PORT))
+        except OSError as exc:
+            print("  UDP lidar_pick fail:", exc)
 
     def publish_pose(self, pose):
         safe = [clamp_angle(i, pose[i]) for i in range(7)]
@@ -627,6 +855,9 @@ def main():
         action="store_true",
         help="Reset bras vers pose de départ (pas de StandDown / grab)",
     )
+    ap.add_argument("--prior-x", type=float, default=None, help="objet cam base_link X")
+    ap.add_argument("--prior-y", type=float, default=None, help="objet cam base_link Y")
+    ap.add_argument("--prior-z", type=float, default=None, help="objet cam base_link Z")
     args = ap.parse_args()
 
     if args.home:
@@ -700,19 +931,68 @@ def main():
             print("\n===== lie-only OK =====\n")
             return
 
+        # 1b) Accroupi : lidar près du prior cam → J0 ; sinon J0 prior cam / défaut
+        bas1 = list(POSES["bas1"])
+        bas2 = list(POSES["bas_ouvert"])
+        prior_xy = None
+        if args.prior_x is not None and args.prior_y is not None:
+            prior_xy = (float(args.prior_x), float(args.prior_y))
+            print(
+                "\n[1b] prior cam base=(%.2f, %.2f, %.2f)"
+                % (
+                    prior_xy[0],
+                    prior_xy[1],
+                    float(args.prior_z) if args.prior_z is not None else 0.12,
+                )
+            )
+        if ENABLE_LIDAR_PICK and lie:
+            print("[1b] Lidar pick scan (accroupi, ancré prior cam)")
+            node.spin_sleep(0.5)
+            hit = node.lidar_detect_pick(
+                timeout=LIDAR_PICK_TIMEOUT, prior_xy=prior_xy
+            )
+            j0 = node.j0_for_pick(default_j0=bas1[0])
+            bas1[0] = clamp_angle(0, j0)
+            bas2[0] = clamp_angle(0, j0)
+            if hit is not None:
+                print(
+                    "  poses grab J0=%.1f lidar=(%.2f,%.2f)"
+                    % (bas1[0], hit[0], hit[1])
+                )
+            else:
+                print(
+                    "  séquence quand même · J0=%.1f (prior/défaut)"
+                    % bas1[0]
+                )
+            validate_pose("bas1_lidar", bas1)
+            validate_pose("bas2_lidar", bas2)
+        else:
+            print("\n[1b] Lidar pick skip (ENABLE=%s lie=%s)" % (ENABLE_LIDAR_PICK, lie))
+            if prior_xy is not None and j0_from_base_xy is not None:
+                j0 = j0_from_base_xy(
+                    prior_xy[0],
+                    prior_xy[1],
+                    j0_offset_deg=J0_OFFSET_DEG,
+                    j0_min_right=J0_MIN_RIGHT,
+                )
+                bas1[0] = clamp_angle(0, j0)
+                bas2[0] = clamp_angle(0, j0)
+                print("  J0 from cam prior only = %.1f" % bas1[0])
+
         # 2) Ouvrir pince au max AVANT de descendre
         print("\n[2] Ouvrir pince au max")
         print("  →", node.open_gripper_max(target=GRIPPER_OPEN))
 
         # 3) Descente step1 puis step2 — staged car J1 fait ~180° depuis HOME.
-        print("\n[3a] Baisser bras (step1, staged)")
+        #    J0 déjà aligné sur l'objet lidar → puis baisser / attraper.
+        print("\n[3a] Baisser bras (step1, staged) J0=%.1f" % bas1[0])
         node.move_to_staged(
-            "bas1", POSES["bas1"], max_step=MOVE_MAX_STEP, max_tries=8, must_arrive=True
+            "bas1", bas1, max_step=MOVE_MAX_STEP, max_tries=8, must_arrive=True
         )
-        print("\n[3b] Baisser bras (step2 / grab)")
+        print("\n[3b] Baisser bras (step2 / grab) J0=%.1f" % bas2[0])
         node.move_to_staged(
             "bas_ouvert",
-            POSES["bas_ouvert"],
+            bas2,
             max_step=MOVE_MAX_STEP,
             max_tries=8,
             must_arrive=True,

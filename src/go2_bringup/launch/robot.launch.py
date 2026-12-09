@@ -176,6 +176,8 @@ def generate_launch_description():
                 "path_udp_port": 5006,
                 "gui_host": "192.168.23.74",
                 "gui_udp_port": 5005,
+                "cmd_vel_udp_port": 5014,
+                "teleop_udp_port": 5015,
                 "odom_topic": "/utlidar/robot_odom",
                 "auto_stand": True,
                 "ignore_frame_mismatch": True,
@@ -183,7 +185,8 @@ def generate_launch_description():
                 "apply_waypoint_yaw": False,
                 "max_waypoint_dist": 30.0,
                 "pos_tol": 0.20,
-                "goal_max_vx": 0.55,
+                "max_vx": 0.6,
+                "goal_max_vx": 0.45,
                 "goal_max_vy": 0.35,
                 "goal_max_vz": 0.8,
                 "turn_first": 0.35,
@@ -218,8 +221,10 @@ def generate_launch_description():
                 "udp_port": 5010,
                 "status_host": "192.168.23.74",
                 "status_udp_port": 5011,
+                "gui_udp_port": 5005,
+                "cmd_vel_udp_port": 5014,
                 "odom_topic": "/utlidar/robot_odom",
-                "reach_x": 0.11,
+                "reach_x": 0.09,
                 "reach_y": -0.45,
                 "reach_y_min": -0.35,  # déjà assez à droite → pas de crab gauche
                 "max_goal_dist": 8.0,
@@ -233,6 +238,7 @@ def generate_launch_description():
                 "near_max_vy": 0.30,
                 "sequence_script": "/home/unitree/pfe_ws/src/arm/d1_sequence_v2.py",
                 "run_sequence": True,
+                "require_patrol": True,  # pick seulement si patrouille active
                 # Patrouille gère le stand ; pick reset le bras au boot
                 "auto_stand": False,
                 "reset_arm_on_start": True,

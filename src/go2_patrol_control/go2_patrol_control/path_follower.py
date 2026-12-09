@@ -32,6 +32,11 @@ try:
 except ImportError:
     from unitree_go.msg import Request
 
+try:
+    from unitree_go.msg import SportModeState
+except ImportError:
+    SportModeState = None
+
 
 SPORT_API = {
     "damp": 1001,
@@ -78,6 +83,17 @@ class PathFollower(Node):
         self.path_udp_port = int(p("path_udp_port", 5006).value)
         self.gui_host = str(p("gui_host", "192.168.23.74").value)
         self.gui_udp_port = int(p("gui_udp_port", 5005).value)
+        # Miroir ROS host (go2_perception cmd_vel_udp) — 5005 = GUI Qt
+        self.cmd_vel_udp_port = int(p("cmd_vel_udp_port", 5014).value)
+        # pick_trigger status (odom / patrol_active)
+        self.status_udp_port = int(p("status_udp_port", 5011).value)
+        # Teleop PC (Jazzy) → UDP :5015 (DDS Foxy↔Jazzy cassé sur Twist)
+        self.teleop_udp_port = int(p("teleop_udp_port", 5015).value)
+        # Vitesse manuelle (télécommande Unitree) → SportModeState, sinon twist odom
+        self.sport_state_topic = str(
+            p("sport_state_topic", "/sportmodestate").value
+        )
+        self.mirror_motion_udp = bool(p("mirror_motion_udp", True).value)
         self.odom_topic = p("odom_topic", "/utlidar/robot_odom").value
         self.auto_stand = p("auto_stand", True).value
         rate_hz = float(p("rate_hz", 20.0).value)
@@ -129,6 +145,23 @@ class PathFollower(Node):
         self.pub = self.create_publisher(Request, "/api/sport/request", 10)
         self.status_pub = self.create_publisher(String, "/go2/patrol_status", 10)
         self.path_vis_pub = self.create_publisher(Path, "/go2/patrol_path_active", 10)
+        # TRANSIENT_LOCAL : approach_pick voit l'état même s'il démarre après
+        _patrol_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self.patrol_active_pub = self.create_publisher(
+            Bool, "/go2/patrol_active", _patrol_qos
+        )
+        # UDP avant _set_patrol_active (sinon crash au boot)
+        self._gui_tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._patrol_active = None  # force 1er publish
+        self._set_patrol_active(False)
+        # Feedback seulement — /cmd_vel est réservé à teleop_keyboard (un seul publisher)
+        self.cmd_vel_pub = self.create_publisher(Twist, "/go2/cmd_vel", 10)
+        self._teleop_override = False
 
         self.create_subscription(Twist, "/cmd_vel", self.on_cmd_vel, 10)
         self.create_subscription(String, "/go2_cmd", self.on_go2_cmd, 10)
@@ -144,6 +177,21 @@ class PathFollower(Node):
             durability=DurabilityPolicy.VOLATILE,
         )
         self.create_subscription(Odometry, self.odom_topic, self.on_odom, odom_qos)
+        self._last_motion_udp = 0.0
+        self._sport_cmd = (0.0, 0.0, 0.0)  # dernier SportModeState
+        self._sport_cmd_time = 0.0
+        if SportModeState is not None:
+            self.create_subscription(
+                SportModeState, self.sport_state_topic, self.on_sport_state, 10
+            )
+            self.get_logger().info(
+                "mirror manuel : %s + odom.twist → UDP cmd_vel"
+                % self.sport_state_topic
+            )
+        else:
+            self.get_logger().warn(
+                "unitree_go.SportModeState absent — mirror manuel via odom.twist"
+            )
 
         self.vx = self.vy = self.vz = 0.0
         self.last_cmd_time = 0.0
@@ -160,7 +208,6 @@ class PathFollower(Node):
         # First odom sample = origin for the GUI stream (no GPS / no map TF).
         self._gui_odom0 = None  # (x, y, yaw)
         self._gui_last_send = 0.0
-        self._gui_tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
         # Waypoints: list of (x, y, yaw_or_None)
         self.waypoints = []
@@ -193,6 +240,14 @@ class PathFollower(Node):
         self._udp_thread = threading.Thread(target=self._udp_loop, name="path_udp")
         self._udp_thread.daemon = True
         self._udp_thread.start()
+        self._teleop_lock = threading.Lock()
+        self._teleop_pending = None
+        self._teleop_sock = None
+        self._teleop_thread = threading.Thread(
+            target=self._teleop_udp_loop, name="teleop_udp"
+        )
+        self._teleop_thread.daemon = True
+        self._teleop_thread.start()
 
         self.create_timer(1.0 / rate_hz, self.tick)
 
@@ -229,6 +284,25 @@ class PathFollower(Node):
         self.status_pub.publish(String(data=text))
         self.get_logger().info("[patrol] %s" % text)
 
+    def _set_patrol_active(self, active):
+        active = bool(active)
+        if active == self._patrol_active:
+            return
+        self._patrol_active = active
+        self.patrol_active_pub.publish(Bool(data=active))
+        self.get_logger().info("patrol_active=%s" % active)
+        # Miroir host pick_trigger (UDP :5011)
+        sock = getattr(self, "_gui_tx", None)
+        if sock is not None:
+            try:
+                payload = json.dumps(
+                    {"type": "patrol_active", "active": active},
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                sock.sendto(payload, (self.gui_host, self.status_udp_port))
+            except OSError:
+                pass
+
     def start_stand_sequence(self):
         self.clear_path("canceled")
         self.enabled = False
@@ -249,6 +323,7 @@ class PathFollower(Node):
         self._avoid_phase = None
         self._avoid_attempts = 0
         self._stuck_wait = False
+        self._set_patrol_active(False)
         if had and status:
             self.set_status(status)
 
@@ -262,6 +337,54 @@ class PathFollower(Node):
         except (OSError, ValueError) as exc:
             self.get_logger().warning("UDP GUI: %s" % exc)
 
+    def _emit_cmd_vel(self, vx, vy, vz, publish_ros=True):
+        """Feedback /go2/cmd_vel + UDP PC (:5005 GUI + :5014). Jamais /cmd_vel."""
+        vx, vy, vz = float(vx), float(vy), float(vz)
+        if publish_ros:
+            msg = Twist()
+            msg.linear.x = vx
+            msg.linear.y = vy
+            msg.angular.z = vz
+            self.cmd_vel_pub.publish(msg)
+        payload = {"type": "cmd_vel", "vx": vx, "vy": vy, "vz": vz}
+        self._send_gui_json(payload)
+        try:
+            raw = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode(
+                "utf-8"
+            )
+            self._gui_tx.sendto(raw, (self.gui_host, self.cmd_vel_udp_port))
+        except (OSError, ValueError):
+            pass
+
+    def _maybe_mirror_motion(self, vx, vy, vz):
+        """Envoie la vitesse réelle (manuel / remote) quand on ne pilote pas le path."""
+        if not self.mirror_motion_udp:
+            return
+        # Pendant patrouille / avoid / pick / teleop : tick envoie déjà la consigne
+        if (
+            self.goal is not None
+            or self._pick_busy
+            or self._avoid_phase is not None
+            or self._teleop_override
+        ):
+            return
+        now = time.monotonic()
+        if now - self._last_motion_udp < 0.05:  # ~20 Hz
+            return
+        self._last_motion_udp = now
+        self._emit_cmd_vel(vx, vy, vz, publish_ros=False)
+
+    def on_sport_state(self, msg):
+        # velocity[3] corps + yaw_speed — télécommande / app Unitree
+        try:
+            vx = float(msg.velocity[0])
+            vy = float(msg.velocity[1])
+            vz = float(msg.yaw_speed)
+        except (AttributeError, IndexError, TypeError):
+            return
+        self._sport_cmd = (vx, vy, vz)
+        self._sport_cmd_time = time.monotonic()
+
     def on_odom(self, msg):
         pos = msg.pose.pose.position
         yaw = quat_to_yaw(msg.pose.pose.orientation)
@@ -271,6 +394,19 @@ class PathFollower(Node):
         self.odom = (x, y, yaw)
         self.odom_time = time.monotonic()
         self.odom_frame = msg.header.frame_id
+
+        # Manuel : privilégier odom.twist (fiable) ; si sport a une consigne plus
+        # forte (remote), prendre le max en |·|.
+        tw = msg.twist.twist
+        ovx = float(tw.linear.x)
+        ovy = float(tw.linear.y)
+        ovz = float(tw.angular.z)
+        vx, vy, vz = ovx, ovy, ovz
+        if (time.monotonic() - self._sport_cmd_time) < 0.3:
+            svx, svy, svz = self._sport_cmd
+            if abs(svx) + abs(svy) + abs(svz) > abs(ovx) + abs(ovy) + abs(ovz):
+                vx, vy, vz = svx, svy, svz
+        self._maybe_mirror_motion(vx, vy, vz)
 
         # Stream pose relative to the first sample. The GUI anchors that to
         # wherever the dog was placed on the map (no GPS).
@@ -540,15 +676,23 @@ class PathFollower(Node):
             return self._path_basis_cmd(self.avoid_vx, side_v * 0.35)
         return (0.0, 0.0, 0.0)
 
-    def on_cmd_vel(self, msg):
-        self.vx = clamp(msg.linear.x, self.max_vx)
-        self.vy = clamp(msg.linear.y, self.max_vy)
-        self.vz = clamp(msg.angular.z, self.max_vz)
+    def _apply_teleop(self, vx, vy, vz, source="ros"):
+        """Teleop prioritaire : pause la patrouille (sans effacer le path)."""
+        self.vx = clamp(float(vx), self.max_vx)
+        self.vy = clamp(float(vy), self.max_vy)
+        self.vz = clamp(float(vz), self.max_vz)
         self.last_cmd_time = time.monotonic()
-        if self.goal is not None and any(
-            abs(v) > 1e-3 for v in (self.vx, self.vy, self.vz)
-        ):
-            self.clear_path("canceled (teleop)")
+        if self._pick_busy:
+            return
+        # Override loco : une seule source Move = teleop
+        if not self._teleop_override:
+            self.get_logger().info("teleop override ON (%s) — patrouille en pause" % source)
+        self._teleop_override = True
+        if self._avoid_phase is not None:
+            self._avoid_phase = None
+
+    def on_cmd_vel(self, msg):
+        self._apply_teleop(msg.linear.x, msg.linear.y, msg.angular.z, source="ros")
 
     def on_go2_cmd(self, msg):
         name = msg.data.strip().lower()
@@ -614,6 +758,60 @@ class PathFollower(Node):
             self._udp_pending = None
         if data is not None:
             self.load_path(data)
+
+    def _teleop_udp_loop(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("0.0.0.0", self.teleop_udp_port))
+        except OSError as exc:
+            self.get_logger().error(
+                "bind teleop UDP :%d : %s" % (self.teleop_udp_port, exc)
+            )
+            sock.close()
+            return
+        sock.settimeout(0.5)
+        self._teleop_sock = sock
+        self.get_logger().info(
+            "écoute UDP teleop 0.0.0.0:%d (PC teleop_keyboard)" % self.teleop_udp_port
+        )
+        while not self._udp_stop:
+            try:
+                data, _addr = sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                payload = json.loads(data.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            if str(payload.get("type") or "").lower() not in ("cmd_vel", "teleop"):
+                continue
+            with self._teleop_lock:
+                self._teleop_pending = payload
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    def _drain_udp_teleop(self):
+        with self._teleop_lock:
+            data = self._teleop_pending
+            self._teleop_pending = None
+        if data is None:
+            return
+        try:
+            self._apply_teleop(
+                data.get("vx", 0.0),
+                data.get("vy", 0.0),
+                data.get("vz", 0.0),
+                source="udp",
+            )
+        except (TypeError, ValueError):
+            pass
 
     def load_path(self, data):
         if not isinstance(data, dict):
@@ -690,6 +888,7 @@ class PathFollower(Node):
         self.path_seq = seq
         self.waypoints = wps
         self.publish_path_vis(wps, "odom" if relative else frame)
+        self._set_patrol_active(True)
         self.set_status(
             "path_loaded seq=%d poses=%d start=%d relative=%s"
             % (seq, len(wps), self.wp_index, relative)
@@ -732,6 +931,7 @@ class PathFollower(Node):
             self.goal = None
             self.phase = None
             self.waypoints = []
+            self._set_patrol_active(False)
             self.set_status("path_done")
             return
         if not self.enabled:
@@ -827,6 +1027,7 @@ class PathFollower(Node):
     # ------------------------------------------------------------------
     def tick(self):
         self._drain_udp_path()
+        self._drain_udp_teleop()
         now = time.monotonic()
 
         if self.seq_idx < len(self.sequence):
@@ -856,6 +1057,7 @@ class PathFollower(Node):
             if self.was_moving:
                 self.send("stop_move")
                 self.was_moving = False
+            self._emit_cmd_vel(0.0, 0.0, 0.0)
             if self._avoid_phase is not None:
                 self._avoid_phase = None
             if not self._pick_hold_logged:
@@ -865,12 +1067,36 @@ class PathFollower(Node):
                 self.goal_start = now  # ne pas timeout pendant le pick
             return
 
+        # Teleop (clavier / UDP) : une seule consigne Move, patrouille en pause
+        if self._teleop_override:
+            fresh = (now - self.last_cmd_time) < self.cmd_timeout
+            if fresh:
+                if self.goal is not None:
+                    self.goal_start = now  # pas de timeout wp pendant teleop
+                vx, vy, vz = self.vx, self.vy, self.vz
+                moving = any(abs(v) > 1e-3 for v in (vx, vy, vz))
+                self._emit_cmd_vel(vx, vy, vz)
+                if moving:
+                    self.send("move", {"x": float(vx), "y": float(vy), "z": float(vz)})
+                    self.was_moving = True
+                elif self.was_moving:
+                    self.send("stop_move")
+                    self.was_moving = False
+                return
+            # timeout teleop → reprise patrouille
+            self._teleop_override = False
+            self.vx = self.vy = self.vz = 0.0
+            self.get_logger().info("teleop override OFF — reprise patrouille")
+            if self.waypoints and self.goal is None and self.wp_index < len(self.waypoints):
+                self._arm_current_waypoint()
+
         # Évitement en cours (ne pas interrompre par le frein)
         if self._avoid_phase is not None and self.goal is not None:
             cmd = self._avoid_step(now)
             if cmd is not None:
                 vx, vy, vz = cmd
                 moving = any(abs(v) > 1e-3 for v in (vx, vy, vz))
+                self._emit_cmd_vel(vx, vy, vz)
                 if moving:
                     self.send("move", {"x": float(vx), "y": float(vy), "z": float(vz)})
                     self.was_moving = True
@@ -885,6 +1111,7 @@ class PathFollower(Node):
             if self.was_moving:
                 self.send("stop_move")
                 self.was_moving = False
+            self._emit_cmd_vel(0.0, 0.0, 0.0)
 
             if self._stuck_wait:
                 # Déjà essayé les 2 côtés : rester ici jusqu'à libération
@@ -935,6 +1162,7 @@ class PathFollower(Node):
             vx, vy, vz = (self.vx, self.vy, self.vz) if fresh else (0.0, 0.0, 0.0)
 
         moving = any(abs(v) > 1e-3 for v in (vx, vy, vz))
+        self._emit_cmd_vel(vx, vy, vz)
         if moving:
             self.send("move", {"x": float(vx), "y": float(vy), "z": float(vz)})
             self.was_moving = True
@@ -955,6 +1183,11 @@ def main(args=None):
         if node._udp_sock is not None:
             try:
                 node._udp_sock.close()
+            except OSError:
+                pass
+        if getattr(node, "_teleop_sock", None) is not None:
+            try:
+                node._teleop_sock.close()
             except OSError:
                 pass
         try:

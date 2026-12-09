@@ -30,7 +30,7 @@ from rclpy.qos import (
     ReliabilityPolicy,
     qos_profile_sensor_data,
 )
-from geometry_msgs.msg import Twist
+from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import Odometry
 from std_msgs.msg import Bool, Float64MultiArray, String
 
@@ -91,6 +91,8 @@ class ApproachPick(Node):
         self.udp_port = int(p("udp_port", 5010).value)
         self.status_host = str(p("status_host", "192.168.23.74").value)
         self.status_udp_port = int(p("status_udp_port", 5011).value)
+        self.gui_udp_port = int(p("gui_udp_port", 5005).value)
+        self.cmd_vel_udp_port = int(p("cmd_vel_udp_port", 5014).value)
         self.odom_topic = str(p("odom_topic", "/utlidar/robot_odom").value)
         self.auto_stand = bool(p("auto_stand", True).value)
         # Reset HOME au démarrage → joints connus, évite dérive J3/J4 quand on bouge J1.
@@ -100,7 +102,7 @@ class ApproachPick(Node):
         # Desired object pose in base_link once parked.
         # Bras grab à droite → objet en base -Y. reach_y = cible préférée si trop centré.
         # Si l'objet est déjà assez à droite (y <= reach_y_min), on ne crab pas plus à gauche.
-        self.reach_x = float(p("reach_x", 0.11).value)
+        self.reach_x = float(p("reach_x", 0.09).value)
         self.reach_y = float(p("reach_y", -0.45).value)
         # Déjà assez à droite (un peu avant la cible) → pas de crab supplémentaire
         self.reach_y_min = float(p("reach_y_min", -0.35).value)
@@ -140,11 +142,14 @@ class ApproachPick(Node):
                 "/home/unitree/pfe_ws/src/arm/d1_sequence_v2.py",
             ).value
         )
+        # Pick auto seulement pendant une patrouille active (/go2/patrol_active)
+        self.require_patrol = bool(p("require_patrol", True).value)
 
         self.pub = self.create_publisher(Request, "/api/sport/request", 10)
         self.status_pub = self.create_publisher(String, "/go2/pick_status", 10)
         self.busy_pub = self.create_publisher(Bool, "/go2/pick_busy", 10)
-        self.cmd_vel_pub = self.create_publisher(Twist, "/go2/approach_cmd_vel", 10)
+        # Pas /cmd_vel : réservé au teleop (sinon conflit avec path_follower)
+        self.cmd_vel_pub = self.create_publisher(Twist, "/go2/cmd_vel", 10)
 
         odom_qos = QoSProfile(
             history=HistoryPolicy.KEEP_LAST,
@@ -155,6 +160,15 @@ class ApproachPick(Node):
         self.create_subscription(Odometry, self.odom_topic, self.on_odom, odom_qos)
         self.create_subscription(String, "/go2_cmd", self.on_go2_cmd, 10)
         self.create_subscription(Bool, "/go2/arm_reset", self.on_arm_reset, 10)
+        _patrol_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self.create_subscription(
+            Bool, "/go2/patrol_active", self.on_patrol_active, _patrol_qos
+        )
         # Même QoS que d1_bridge (BEST_EFFORT) sinon pas de FB → skip reset à tort
         self.create_subscription(
             Float64MultiArray,
@@ -169,6 +183,7 @@ class ApproachPick(Node):
         self.was_moving = False
         self._arm_deg = None
         self._arm_deg_time = 0.0
+        self._patrol_active = False
 
         self.sequence = []
         self.seq_idx = 0
@@ -180,6 +195,12 @@ class ApproachPick(Node):
         self.busy = False
         self._arm_proc = None
         self._pick_busy_msg = False
+        # Hold patrouille pendant validation caméra (avant confirm / pick)
+        self._validate_hold = False
+        # Objet caméra en odom (pour prior lidar à l'accroupissement)
+        self._obj_odom = None  # (wx, wy, wz) | None
+        self._obj_label = "?"
+        self.prior_pub = self.create_publisher(PoseStamped, "/go2/lidar_pick_prior", 10)
 
         self._udp_lock = threading.Lock()
         self._udp_pending = None
@@ -242,6 +263,25 @@ class ApproachPick(Node):
                 payload, (self.status_host, self.status_udp_port)
             )
         except OSError:
+            pass
+
+    def _emit_cmd_vel(self, vx, vy, vz):
+        """Publie /cmd_vel + UDP JSON type=cmd_vel → PC (:5005 GUI + :5014 ROS)."""
+        vx, vy, vz = float(vx), float(vy), float(vz)
+        msg = Twist()
+        msg.linear.x = vx
+        msg.linear.y = vy
+        msg.angular.z = vz
+        self.cmd_vel_pub.publish(msg)
+        try:
+            payload = json.dumps(
+                {"type": "cmd_vel", "vx": vx, "vy": vy, "vz": vz},
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("utf-8")
+            self._status_tx.sendto(payload, (self.status_host, self.gui_udp_port))
+            self._status_tx.sendto(payload, (self.status_host, self.cmd_vel_udp_port))
+        except (OSError, ValueError):
             pass
 
     def _set_pick_busy(self, busy):
@@ -312,6 +352,23 @@ class ApproachPick(Node):
         if name in ("arm_reset", "home", "reset_arm"):
             self._start_home_sequence()
 
+    def on_patrol_active(self, msg):
+        active = bool(msg.data)
+        if active == self._patrol_active:
+            return
+        self._patrol_active = active
+        # Miroir host (pick_trigger) — DDS Foxy↔Jazzy peu fiable
+        try:
+            payload = json.dumps(
+                {"type": "patrol_active", "active": active},
+                separators=(",", ":"),
+            ).encode("utf-8")
+            self._status_tx.sendto(
+                payload, (self.status_host, self.status_udp_port)
+            )
+        except OSError:
+            pass
+
     def on_arm_reset(self, msg):
         if msg.data:
             self._start_home_sequence()
@@ -355,21 +412,60 @@ class ApproachPick(Node):
         if data is not None:
             self.handle_pick(data)
 
+    def _enter_validate_hold(self):
+        """Stop + hold patrouille le temps de confirmer la détection."""
+        if self.require_patrol and not self._patrol_active:
+            self.set_status("rejected_no_patrol")
+            return
+        if self.busy or self.goal is not None:
+            return
+        if self._arm_proc is not None and self._arm_proc.poll() is None:
+            return
+        self._validate_hold = True
+        self._set_pick_busy(True)
+        if self.was_moving:
+            self.send("stop_move")
+            self.was_moving = False
+        self._emit_cmd_vel(0.0, 0.0, 0.0)
+        self.set_status("validating")
+
+    def _release_validate_hold(self, status="validate_failed"):
+        """Reprend la patrouille si on n'a pas enchaîné sur un pick."""
+        if self.busy or self.goal is not None:
+            return
+        if self._arm_proc is not None and self._arm_proc.poll() is None:
+            return
+        if not self._validate_hold and not self._pick_busy_msg:
+            return
+        self._validate_hold = False
+        self._set_pick_busy(False)
+        self.set_status(status)
+
     def handle_pick(self, data):
         if not isinstance(data, dict):
             return
         typ = str(data.get("type") or "pick").lower()
         if typ in ("cancel", "cancel_pick"):
+            self._validate_hold = False
             self.cancel_goal("canceled")
             return
         if typ in ("arm_reset", "home", "reset_arm"):
             self._start_home_sequence()
+            return
+        if typ in ("validate_hold", "hold_validate"):
+            self._enter_validate_hold()
+            return
+        if typ in ("validate_release", "release_validate"):
+            self._release_validate_hold("validate_failed")
             return
         if typ not in ("pick", "approach_pick", "sequence"):
             self.get_logger().warn("UDP type inconnu: %s" % typ)
             return
         if self.busy or self.goal is not None:
             self.set_status("busy")
+            return
+        if self.require_patrol and not self._patrol_active:
+            self.set_status("rejected_no_patrol")
             return
         if self.odom is None:
             self.set_status("rejected_no_odom")
@@ -390,9 +486,9 @@ class ApproachPick(Node):
         conf = float(data.get("conf") or 0.0)
         frame = str(data.get("frame_id") or "camera_color_optical_frame").lower()
         if frame in ("base_link", "base", "odom_base"):
-            bx, by = cx, cy
+            bx, by, bz = cx, cy, cz
         else:
-            bx, by, _bz = optical_to_base(
+            bx, by, bz = optical_to_base(
                 cx, cy, cz, self.cam_tx, self.cam_ty, self.cam_tz
             )
 
@@ -409,6 +505,13 @@ class ApproachPick(Node):
         c, s = math.cos(oyaw), math.sin(oyaw)
         gx = ox + c * dx_b - s * dy_b
         gy = oy + s * dx_b + c * dy_b
+        # Objet en odom (pour prior lidar après approche)
+        self._obj_odom = (
+            ox + c * bx - s * by,
+            oy + s * bx + c * by,
+            float(bz),
+        )
+        self._obj_label = label
         # Pas de cap imposé (gyaw=None) : translation vx/vy seule, sinon spin sur place.
 
         dist = math.hypot(gx - ox, gy - oy)
@@ -417,6 +520,7 @@ class ApproachPick(Node):
             return
 
         # Hold patrouille AVANT tout Move (évite conflit sport)
+        self._validate_hold = False  # pick prend le relais du hold validation
         self._set_pick_busy(True)
         # Ré-asser balance avant Move (sinon Go2 ignore parfois la loco).
         self.send("balance_stand")
@@ -479,6 +583,29 @@ class ApproachPick(Node):
         vy = _floor(vy, min(self.min_vy, max_vy))
         return (vx, vy, 0.0)
 
+    def _obj_prior_base(self):
+        """Pose objet caméra en base_link courant (après approche)."""
+        if self._obj_odom is None or self.odom is None:
+            # Fallback parking nominal (devant / droite bras)
+            return (self.reach_x, self.reach_y, 0.12)
+        wx, wy, wz = self._obj_odom
+        ox, oy, oyaw = self.odom
+        c, s = math.cos(oyaw), math.sin(oyaw)
+        dx, dy = wx - ox, wy - oy
+        bx = c * dx + s * dy
+        by = -s * dx + c * dy
+        return (float(bx), float(by), float(wz))
+
+    def _publish_lidar_prior(self, bx, by, bz):
+        ps = PoseStamped()
+        ps.header.stamp = self.get_clock().now().to_msg()
+        ps.header.frame_id = "base_link"
+        ps.pose.position.x = float(bx)
+        ps.pose.position.y = float(by)
+        ps.pose.position.z = float(bz)
+        ps.pose.orientation.w = 1.0
+        self.prior_pub.publish(ps)
+
     def _goal_reached(self):
         self.goal = None
         self.phase = None
@@ -487,7 +614,22 @@ class ApproachPick(Node):
             self.was_moving = False
         self.set_status("approach_done")
         if self.run_sequence:
-            self._start_arm_sequence()
+            bx, by, bz = self._obj_prior_base()
+            self._publish_lidar_prior(bx, by, bz)
+            self.get_logger().info(
+                "lidar prior cam base=(%.2f, %.2f, %.2f) label=%s"
+                % (bx, by, bz, self._obj_label)
+            )
+            self._start_arm_sequence(
+                extra_args=[
+                    "--prior-x",
+                    "%.3f" % bx,
+                    "--prior-y",
+                    "%.3f" % by,
+                    "--prior-z",
+                    "%.3f" % bz,
+                ]
+            )
         else:
             self.busy = False
             self.set_status("idle")
@@ -607,11 +749,7 @@ class ApproachPick(Node):
         else:
             vx = vy = vz = 0.0
 
-        cmd = Twist()
-        cmd.linear.x = float(vx)
-        cmd.linear.y = float(vy)
-        cmd.angular.z = float(vz)
-        self.cmd_vel_pub.publish(cmd)
+        self._emit_cmd_vel(vx, vy, vz)
 
         moving = any(abs(v) > 1e-3 for v in (vx, vy, vz))
         if moving:

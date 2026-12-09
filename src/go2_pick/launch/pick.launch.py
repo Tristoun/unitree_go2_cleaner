@@ -38,7 +38,7 @@ def generate_launch_description():
                 "status_udp_port": 5011,
                 "odom_topic": "/utlidar/robot_odom",
                 # Objet à droite / un peu derrière — gros décalage Y.
-                "reach_x": 0.11,
+                "reach_x": 0.09,
                 "reach_y": -0.45,
                 "reach_y_min": -0.35,
                 "max_goal_dist": 8.0,
