@@ -1,0 +1,45 @@
+
+#!/usr/sbin/nft -f
+
+# RobotGuard - Network Security
+# Unitree Go2 Cleaner
+
+define trusted_pc = 192.168.23.74
+
+table inet robotguard {
+
+    chain input {
+
+        type filter hook input priority 0;
+        policy accept;
+
+        # Allow local communications
+        iifname "lo" accept
+
+        # Allow robot commands from trusted PC
+        ip saddr $trusted_pc udp dport {
+            5006, 5010, 5015
+        } counter accept
+
+        # Log unauthorized robot commands
+        udp dport { 5006, 5010, 5015 } \
+            limit rate 5/second \
+            log prefix "RobotGuard UDP blocked: "
+
+        # Block unauthorized robot commands
+        udp dport { 5006, 5010, 5015 } counter drop
+
+        # Allow SSH and ROSBridge from trusted PC
+        ip saddr $trusted_pc tcp dport {
+            22, 9090
+        } counter accept
+
+        # Log unauthorized TCP connections
+        tcp dport { 22, 9090 } \
+            limit rate 5/second \
+            log prefix "RobotGuard TCP blocked: "
+
+        # Block unauthorized TCP connections
+        tcp dport { 22, 9090 } counter drop
+    }
+}
