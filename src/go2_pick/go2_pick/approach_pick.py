@@ -30,7 +30,7 @@ from rclpy.qos import (
     ReliabilityPolicy,
     qos_profile_sensor_data,
 )
-from geometry_msgs.msg import PoseStamped, Twist
+from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from std_msgs.msg import Bool, Float64MultiArray, String
 
@@ -89,7 +89,7 @@ class ApproachPick(Node):
         p = self.declare_parameter
 
         self.udp_port = int(p("udp_port", 5010).value)
-        self.status_host = str(p("status_host", "192.168.23.74").value)
+        self.status_host = str(p("status_host", "10.31.59.183").value)
         self.status_udp_port = int(p("status_udp_port", 5011).value)
         self.gui_udp_port = int(p("gui_udp_port", 5005).value)
         self.cmd_vel_udp_port = int(p("cmd_vel_udp_port", 5014).value)
@@ -197,10 +197,9 @@ class ApproachPick(Node):
         self._pick_busy_msg = False
         # Hold patrouille pendant validation caméra (avant confirm / pick)
         self._validate_hold = False
-        # Objet caméra en odom (pour prior lidar à l'accroupissement)
+        # Objet caméra en odom → prior J0 bras après approche
         self._obj_odom = None  # (wx, wy, wz) | None
         self._obj_label = "?"
-        self.prior_pub = self.create_publisher(PoseStamped, "/go2/lidar_pick_prior", 10)
 
         self._udp_lock = threading.Lock()
         self._udp_pending = None
@@ -505,7 +504,7 @@ class ApproachPick(Node):
         c, s = math.cos(oyaw), math.sin(oyaw)
         gx = ox + c * dx_b - s * dy_b
         gy = oy + s * dx_b + c * dy_b
-        # Objet en odom (pour prior lidar après approche)
+        # Objet en odom (mémoire cam → prior J0 après approche)
         self._obj_odom = (
             ox + c * bx - s * by,
             oy + s * bx + c * by,
@@ -596,16 +595,6 @@ class ApproachPick(Node):
         by = -s * dx + c * dy
         return (float(bx), float(by), float(wz))
 
-    def _publish_lidar_prior(self, bx, by, bz):
-        ps = PoseStamped()
-        ps.header.stamp = self.get_clock().now().to_msg()
-        ps.header.frame_id = "base_link"
-        ps.pose.position.x = float(bx)
-        ps.pose.position.y = float(by)
-        ps.pose.position.z = float(bz)
-        ps.pose.orientation.w = 1.0
-        self.prior_pub.publish(ps)
-
     def _goal_reached(self):
         self.goal = None
         self.phase = None
@@ -615,9 +604,8 @@ class ApproachPick(Node):
         self.set_status("approach_done")
         if self.run_sequence:
             bx, by, bz = self._obj_prior_base()
-            self._publish_lidar_prior(bx, by, bz)
             self.get_logger().info(
-                "lidar prior cam base=(%.2f, %.2f, %.2f) label=%s"
+                "cam prior base=(%.2f, %.2f, %.2f) label=%s"
                 % (bx, by, bz, self._obj_label)
             )
             self._start_arm_sequence(

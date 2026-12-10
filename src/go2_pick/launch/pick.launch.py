@@ -34,7 +34,7 @@ def generate_launch_description():
             output="screen",
             parameters=[{
                 "udp_port": 5010,
-                "status_host": "192.168.23.74",
+                "status_host": "10.31.59.183",
                 "status_udp_port": 5011,
                 "odom_topic": "/utlidar/robot_odom",
                 # Objet à droite / un peu derrière — gros décalage Y.

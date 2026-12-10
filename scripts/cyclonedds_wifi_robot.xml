@@ -12,7 +12,7 @@
       <ParticipantIndex>auto</ParticipantIndex>
       <MaxAutoParticipantIndex>100</MaxAutoParticipantIndex>
       <Peers>
-        <Peer address="192.168.23.74"/>
+        <Peer address="10.31.59.183"/>
       </Peers>
     </Discovery>
   </Domain>

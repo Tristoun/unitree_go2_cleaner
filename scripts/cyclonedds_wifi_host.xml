@@ -5,7 +5,7 @@
     <General>
       <Interfaces>
         <!-- autre projet (cdr2027) : address="192.168.23.234" -->
-        <NetworkInterface address="192.168.23.74"/>
+        <NetworkInterface address="10.31.59.183"/>
       </Interfaces>
       <AllowMulticast>true</AllowMulticast>
     </General>
@@ -13,7 +13,7 @@
       <ParticipantIndex>auto</ParticipantIndex>
       <MaxAutoParticipantIndex>100</MaxAutoParticipantIndex>
       <Peers>
-        <Peer address="192.168.23.251"/>
+        <Peer address="10.31.59.107"/>
       </Peers>
     </Discovery>
   </Domain>

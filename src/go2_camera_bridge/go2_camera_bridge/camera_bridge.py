@@ -2,9 +2,9 @@
 """D435i color + depth → UDP to host PC.
 
 Color JPEG     → pc_ip:udp_port        (G2JP), default :5007
-Depth colormap → pc_ip:depth_udp_port  (G2DP), default :5008
-Depth raw z16  → pc_ip:depth_raw_port  (G2DZ zlib), default :5009
-Intrinsics     → pc_ip:depth_raw_port  (G2IN), ~2 Hz
+Depth colormap → pc_ip:depth_udp_port  (G2DP), off by default (viz only)
+Depth raw z16  → pc_ip:depth_raw_port  (G2DZ zlib), half-res + stride by default
+Intrinsics     → color dims on :5007/:5009 (G2IN), ~2 Hz
 """
 import socket
 import time
@@ -26,11 +26,11 @@ class CameraBridge(Node):
     def __init__(self):
         super().__init__("go2_camera_bridge")
         p = self.declare_parameter
-        self.pc_ip = str(p("pc_ip", "192.168.23.74").value)
+        self.pc_ip = str(p("pc_ip", "10.31.59.183").value)
         self.udp_port = int(p("udp_port", 5007).value)
         self.depth_udp_port = int(p("depth_udp_port", 5008).value)
         self.depth_raw_port = int(p("depth_raw_port", 5009).value)
-        self.enable_depth = bool(p("enable_depth", True).value)
+        self.enable_depth = bool(p("enable_depth", False).value)
         self.enable_raw_depth = bool(p("enable_raw_depth", True).value)
         self.width = int(p("width", 640).value)
         self.height = int(p("height", 480).value)
@@ -42,6 +42,9 @@ class CameraBridge(Node):
         # Same scale as D435i_ROS.py depth colormap.
         self.depth_alpha = float(p("depth_alpha", 0.03).value)
         self.intrinsics_period = float(p("intrinsics_period", 0.5).value)
+        # Bandwidth: downsample + throttle raw depth (color stays full-res).
+        self.depth_raw_scale = float(p("depth_raw_scale", 0.5).value)
+        self.depth_raw_stride = max(1, int(p("depth_raw_stride", 2).value))
 
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.dest_color = (self.pc_ip, self.udp_port)
@@ -125,7 +128,12 @@ class CameraBridge(Node):
         if self.enable_depth:
             extra.append("colormap → %s:%d" % (self.pc_ip, self.depth_udp_port))
         if self.enable_raw_depth:
-            extra.append("raw z16 → %s:%d" % (self.pc_ip, self.depth_raw_port))
+            rw = max(1, int(round(self.width * self.depth_raw_scale)))
+            rh = max(1, int(round(self.height * self.depth_raw_scale)))
+            extra.append(
+                "raw z16 %dx%d stride=%d → %s:%d"
+                % (rw, rh, self.depth_raw_stride, self.pc_ip, self.depth_raw_port)
+            )
         self.get_logger().info(
             "D435i %dx%d@%d → UDP %s:%d (jpeg q=%d)%s"
             % (
@@ -140,12 +148,14 @@ class CameraBridge(Node):
         )
         self._send_intrinsics()
 
-    def _send(self, payload, seq, dest, magic):
+    def _send(self, payload, seq, dest, magic, width=None, height=None):
+        w = self.width if width is None else width
+        h = self.height if height is None else height
         for pkt in pack_chunks(
             payload,
             seq,
-            self.width,
-            self.height,
+            w,
+            h,
             self.chunk_size,
             magic=magic,
         ):
@@ -221,20 +231,38 @@ class CameraBridge(Node):
                     self.seq_depth = (self.seq_depth + 1) & 0xFFFFFFFF
                     self._send(dj, self.seq_depth, self.dest_depth, MAGIC_DEPTH)
 
-            if self.enable_raw_depth:
-                # uint16 mm, row-major — zlib for WiFi (same dims as color, aligned)
-                raw = depth_img.astype(self.np.uint16, copy=False).tobytes()
+            if self.enable_raw_depth and (self.seq % self.depth_raw_stride) == 0:
+                # uint16 mm, optionally downscaled — header w/h = sent dims
+                send_depth = depth_img
+                dw, dh = int(depth_img.shape[1]), int(depth_img.shape[0])
+                if abs(self.depth_raw_scale - 1.0) > 1e-6:
+                    dw = max(1, int(round(self.width * self.depth_raw_scale)))
+                    dh = max(1, int(round(self.height * self.depth_raw_scale)))
+                    send_depth = self.cv2.resize(
+                        depth_img, (dw, dh), interpolation=self.cv2.INTER_NEAREST
+                    )
+                raw = send_depth.astype(self.np.uint16, copy=False).tobytes()
                 blob = zlib.compress(raw, 1)
                 raw_len = len(blob)
                 self.seq_raw = (self.seq_raw + 1) & 0xFFFFFFFF
-                self._send(blob, self.seq_raw, self.dest_raw, MAGIC_DEPTH_RAW)
+                self._send(
+                    blob,
+                    self.seq_raw,
+                    self.dest_raw,
+                    MAGIC_DEPTH_RAW,
+                    width=dw,
+                    height=dh,
+                )
 
         self._frames += 1
         if now - self._last_log >= 5.0:
-            self.get_logger().info(
-                "sent %d frames · color %d B · depth jpeg %d B · raw %d B · seq %d"
-                % (self._frames, len(jpeg), depth_jpeg_len, raw_len, self.seq)
-            )
+            parts = ["sent %d frames · color %d B" % (self._frames, len(jpeg))]
+            if self.enable_depth:
+                parts.append("depth jpeg %d B" % depth_jpeg_len)
+            if self.enable_raw_depth:
+                parts.append("raw %d B" % raw_len)
+            parts.append("seq %d" % self.seq)
+            self.get_logger().info(" · ".join(parts))
             self._last_log = now
 
     def destroy_node(self):

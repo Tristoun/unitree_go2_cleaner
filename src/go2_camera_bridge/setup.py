@@ -23,6 +23,7 @@ setup(
     entry_points={
         'console_scripts': [
             'camera_bridge = go2_camera_bridge.camera_bridge:main',
+            'edge_vision = go2_camera_bridge.edge_vision:main',
         ],
     },
 )

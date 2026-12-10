@@ -19,7 +19,8 @@ from launch_ros.actions import Node
 # ---------------------------------------------------------------------------
 # Flags — True/False (string) : commente mentalement / bascule ici
 # ---------------------------------------------------------------------------
-ENABLE_CAMERA = "true"     # D435i → UDP JPEG color/depth/raw
+ENABLE_CAMERA = "false"    # heavy JPEG/depth bridge — off when edge vision on
+ENABLE_EDGE_VISION = "true"  # local YOLO imgsz=960 → UDP dets + light preview
 ENABLE_D1 = "true"         # d1 serve + bridge
 ENABLE_LIDAR = "true"      # Hesai PandarXT-16 → /lidar_points (eth0 192.168.123.x)
 ENABLE_OBSTACLES = "true"  # clusters + front_blocked
@@ -45,6 +46,7 @@ def generate_launch_description():
     eth_xml = os.path.expanduser("~/cyclonedds_ws/cyclonedds.xml")
 
     enable_camera = LaunchConfiguration("enable_camera")
+    enable_edge_vision = LaunchConfiguration("enable_edge_vision")
     enable_d1 = LaunchConfiguration("enable_d1")
     enable_lidar = LaunchConfiguration("enable_lidar")
     enable_obstacles = LaunchConfiguration("enable_obstacles")
@@ -54,9 +56,15 @@ def generate_launch_description():
 
     hesai_share = get_package_share_directory("hesai_ros_driver")
     hesai_config = os.path.join(hesai_share, "config", "config.yaml")
+    model_pt = os.path.expanduser("~/pfe_ws/models/taco_yolov8s.pt")
+    if not os.path.isfile(model_pt):
+        model_pt = os.path.expanduser(
+            "~/pfe_ws/src/unitree_d435i/models/taco_yolov8s.pt"
+        )
 
     return LaunchDescription([
         DeclareLaunchArgument("enable_camera", default_value=ENABLE_CAMERA),
+        DeclareLaunchArgument("enable_edge_vision", default_value=ENABLE_EDGE_VISION),
         DeclareLaunchArgument("enable_d1", default_value=ENABLE_D1),
         DeclareLaunchArgument("enable_lidar", default_value=ENABLE_LIDAR),
         DeclareLaunchArgument("enable_obstacles", default_value=ENABLE_OBSTACLES),
@@ -69,7 +77,7 @@ def generate_launch_description():
         SetEnvironmentVariable("ROS_DOMAIN_ID", "0"),
         SetEnvironmentVariable("CYCLONEDDS_URI", eth_xml),
 
-        # ---- caméra ----
+        # ---- caméra (legacy full JPEG/depth bridge) ----
         Node(
             condition=IfCondition(enable_camera),
             package="go2_camera_bridge",
@@ -77,19 +85,56 @@ def generate_launch_description():
             name="go2_camera_bridge",
             output="screen",
             parameters=[{
-                "pc_ip": "192.168.23.74",
+                "pc_ip": "10.31.59.183",
                 "udp_port": 5007,
                 "depth_udp_port": 5008,
                 "depth_raw_port": 5009,
-                "enable_depth": True,
+                "enable_depth": False,
                 "enable_raw_depth": True,
                 "width": 640,
                 "height": 480,
                 "fps": 15,
-                "jpeg_quality": 60,
-                "depth_jpeg_quality": 50,
-                "chunk_size": 1200,
-                "intrinsics_period": 0.5,
+                "jpeg_quality": 50,
+                "depth_jpeg_quality": 40,
+                "depth_raw_scale": 0.5,
+                "depth_raw_stride": 5,
+                "chunk_size": 1400,
+                "intrinsics_period": 1.0,
+            }],
+        ),
+
+        # ---- edge vision: YOLO imgsz=960 local → dets UDP + light preview ----
+        Node(
+            condition=IfCondition(enable_edge_vision),
+            package="go2_camera_bridge",
+            executable="edge_vision",
+            name="go2_edge_vision",
+            output="screen",
+            parameters=[{
+                "pc_ip": "10.31.59.183",
+                "udp_port": 5007,
+                "dets_udp_port": 5016,
+                "width": 640,
+                "height": 480,
+                "fps": 10,
+                "model_path": model_pt,
+                "engine_path": os.path.expanduser(
+                    "~/pfe_ws/models/taco_yolov8s_fp16.engine"
+                ),
+                "imgsz": 960,
+                "conf": 0.25,
+                "preview_enable": True,
+                "preview_width": 320,
+                "preview_height": 240,
+                "preview_quality": 40,
+                "preview_stride": 2,
+                "infer_stride": 1,
+                "chunk_size": 1400,
+                "intrinsics_period": 1.0,
+                "min_depth": 0.25,
+                "max_depth": 8.0,
+                "depth_margin": 0.15,
+                "frame_id": "camera_color_optical_frame",
             }],
         ),
 
@@ -156,10 +201,11 @@ def generate_launch_description():
                 "block_clearance": 0.90,
                 "grid_res": 0.25,
                 "min_cell_points": 3,  # clusters lointains plus clairsemés
-                "point_stride": 3,
+                "point_stride": 6,     # CPU: subsample cloud (was 3 → ~90% d'un core)
+                "cloud_stride": 2,     # process 1 cloud / 2 (~5 Hz obst)
                 "udp_max_obstacles": 200,
                 # UDP → lidar_dog (host), pas de DDS Foxy↔Jazzy
-                "pc_ip": "192.168.23.74",
+                "pc_ip": "10.31.59.183",
                 "udp_port": 5012,      # go2_perception / Foxglove
                 "udp_port_ui": 5013,   # lidar_viewer Qt
             }],
@@ -174,7 +220,7 @@ def generate_launch_description():
             output="screen",
             parameters=[{
                 "path_udp_port": 5006,
-                "gui_host": "192.168.23.74",
+                "gui_host": "10.31.59.183",
                 "gui_udp_port": 5005,
                 "cmd_vel_udp_port": 5014,
                 "teleop_udp_port": 5015,
@@ -219,7 +265,7 @@ def generate_launch_description():
             output="screen",
             parameters=[{
                 "udp_port": 5010,
-                "status_host": "192.168.23.74",
+                "status_host": "10.31.59.183",
                 "status_udp_port": 5011,
                 "gui_udp_port": 5005,
                 "cmd_vel_udp_port": 5014,

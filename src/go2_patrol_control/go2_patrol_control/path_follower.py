@@ -81,7 +81,7 @@ class PathFollower(Node):
         p = self.declare_parameter
 
         self.path_udp_port = int(p("path_udp_port", 5006).value)
-        self.gui_host = str(p("gui_host", "192.168.23.74").value)
+        self.gui_host = str(p("gui_host", "10.31.59.183").value)
         self.gui_udp_port = int(p("gui_udp_port", 5005).value)
         # Miroir ROS host (go2_perception cmd_vel_udp) — 5005 = GUI Qt
         self.cmd_vel_udp_port = int(p("cmd_vel_udp_port", 5014).value)
@@ -756,8 +756,29 @@ class PathFollower(Node):
         with self._udp_lock:
             data = self._udp_pending
             self._udp_pending = None
-        if data is not None:
-            self.load_path(data)
+        if data is None:
+            return
+        typ = str(data.get("type") or "").lower()
+        if typ in ("estop", "emergency_stop", "stop", "cancel"):
+            self.emergency_stop()
+            return
+        self.load_path(data)
+
+    def emergency_stop(self):
+        """GUI / UDP : coupe path + Move immédiatement."""
+        self.clear_path("estop")
+        self._teleop_override = False
+        self.vx = self.vy = self.vz = 0.0
+        self._avoid_phase = None
+        self._paused_obst = False
+        try:
+            self.send("stop_move")
+        except Exception:
+            pass
+        self.was_moving = False
+        self._emit_cmd_vel(0.0, 0.0, 0.0)
+        self.set_status("estop")
+        self.get_logger().warn("ESTOP — path cleared, stop_move")
 
     def _teleop_udp_loop(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
