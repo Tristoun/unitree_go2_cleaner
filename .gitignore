@@ -39,6 +39,10 @@ _robot_ref/
 *.pt
 *.onnx
 *.engine
+# ship TACO weights used by edge_vision / robot.launch
+!models/taco_yolov8s.pt
+!models/taco_yolov8s_fp16.engine
+!models/taco_yolov8s.onnx
 
 # Hesai / driver runtime logs
 *.log
