@@ -642,6 +642,12 @@ def main():
     ap.add_argument("--prior-x", type=float, default=None, help="objet cam base_link X")
     ap.add_argument("--prior-y", type=float, default=None, help="objet cam base_link Y")
     ap.add_argument("--prior-z", type=float, default=None, help="objet cam base_link Z")
+    ap.add_argument(
+        "--phase",
+        choices=("full", "grab", "deposit"),
+        default="full",
+        help="full=grab+panier ; grab=jusqu'au stand ; deposit=panier+HOME (après vérif)",
+    )
     args = ap.parse_args()
 
     if args.home:
@@ -701,145 +707,174 @@ def main():
             ):
                 rclpy.spin_once(node, timeout_sec=0.1)
 
-        # 1) Coucher
-        if lie:
-            print("\n[1] StandDown")
-            node.go2_lie_down()
-            # Re-couple après lie : sinon bas1 reste figé plusieurs tries.
-            node.ensure_enable(force=True)
+        do_grab = args.phase in ("full", "grab")
+        do_deposit = args.phase in ("full", "deposit")
+
+        if do_grab:
+            # 1) Coucher
+            if lie:
+                print("\n[1] StandDown")
+                node.go2_lie_down()
+                # Re-couple après lie : sinon bas1 reste figé plusieurs tries.
+                node.ensure_enable(force=True)
+                node.spin_sleep(1.0)
+            else:
+                print("\n[1] --no-lie")
+
+            if args.lie_only:
+                print("\n===== lie-only OK =====\n")
+                return
+
+            # 1b) J0 depuis prior caméra (mémoire approach) — pas de lidar
+            bas1 = list(POSES["bas1"])
+            bas2 = list(POSES["bas_ouvert"])
+            if args.prior_x is not None and args.prior_y is not None:
+                prior_xy = (float(args.prior_x), float(args.prior_y))
+                j0 = j0_from_base_xy(
+                    prior_xy[0],
+                    prior_xy[1],
+                    offset_deg=J0_OFFSET_DEG,
+                    j0_min_right=J0_MIN_RIGHT,
+                )
+                bas1[0] = clamp_angle(0, j0)
+                bas2[0] = clamp_angle(0, j0)
+                print(
+                    "\n[1b] J0 cam prior=(%.2f, %.2f) → %.1f°"
+                    % (prior_xy[0], prior_xy[1], bas1[0])
+                )
+                validate_pose("bas1_cam", bas1)
+                validate_pose("bas2_cam", bas2)
+            else:
+                print("\n[1b] pas de prior cam → J0 défaut %.1f" % bas1[0])
+
+            # 2) Ouvrir pince au max AVANT de descendre
+            print("\n[2] Ouvrir pince au max")
+            print("  →", node.open_gripper_max(target=GRIPPER_OPEN))
+
+            # 3) Descente step1 puis step2 — staged car J1 fait ~180° depuis HOME.
+            print("\n[3a] Baisser bras (step1, staged) J0=%.1f" % bas1[0])
+            node.move_to_staged(
+                "bas1", bas1, max_step=MOVE_MAX_STEP, max_tries=8, must_arrive=True
+            )
+            print("\n[3b] Baisser bras (step2 / grab) J0=%.1f" % bas2[0])
+            node.move_to_staged(
+                "bas_ouvert",
+                bas2,
+                max_step=MOVE_MAX_STEP,
+                max_tries=8,
+                must_arrive=True,
+            )
+
+            # 4) Attendre avant de pincer — uniquement une fois en position
+            print("\n[4] Attente avant pince (%.1fs)" % WAIT_BEFORE_GRIP)
+            node.spin_sleep(WAIT_BEFORE_GRIP)
+
+            # 5) Pincer (bras figé). Si J6 ne va pas à CLOSE → objet saisi, on garde.
+            print("\n[5] Fermer pince")
+            result = node.close_gripper_detect_grasp(
+                target=GRIPPER_CLOSE, pulses=4
+            )
+            print("  →", result)
+            # Laisse le bridge finir la file avant la remonte (évite mouvements après coup)
+            print("  pause bus 2s")
+            node.spin_sleep(2.0)
+
+        if do_grab:
+            # 6) Remonter : 1× J1 → 35°, reste figé (évite allers-retours move_to/enable).
+            print("\n[6] Remonter le bras (J1 only)")
+            node.remonte_j1_only(j1_target=REMONTE_J1, hold6=node.gripper_hold_deg)
             node.spin_sleep(1.0)
-        else:
-            print("\n[1] --no-lie")
 
-        if args.lie_only:
-            print("\n===== lie-only OK =====\n")
-            return
+            # 7) Remonter le chien — bras reste en couple
+            if lie:
+                print("\n[7] Remonter le chien (bras tenu)")
+                node.go2_stand_up()
+                node.ensure_enable(force=True)
+                node.spin_sleep(0.5)
 
-        # 1b) J0 depuis prior caméra (mémoire approach) — pas de lidar
-        bas1 = list(POSES["bas1"])
-        bas2 = list(POSES["bas_ouvert"])
-        if args.prior_x is not None and args.prior_y is not None:
-            prior_xy = (float(args.prior_x), float(args.prior_y))
-            j0 = j0_from_base_xy(
-                prior_xy[0],
-                prior_xy[1],
-                offset_deg=J0_OFFSET_DEG,
-                j0_min_right=J0_MIN_RIGHT,
-            )
-            bas1[0] = clamp_angle(0, j0)
-            bas2[0] = clamp_angle(0, j0)
+            if args.phase == "grab":
+                print(
+                    "\n===== GRAB OK (debout, pince tenue) — vérif caméra côté host =====\n"
+                )
+                return
+
+        if do_deposit:
+            # deposit-only : reprise J6 depuis feedback (grab = autre process)
+            if args.phase == "deposit":
+                t_fb = time.time()
+                while node.current_angles is None and time.time() - t_fb < 3.0:
+                    rclpy.spin_once(node, timeout_sec=0.1)
+                if node.current_angles is not None:
+                    node.gripper_hold_deg = clamp_angle(6, node.current_angles[6])
+                    print(
+                        "\n[deposit] hold J6 depuis FB = %.1f"
+                        % node.gripper_hold_deg
+                    )
+                if lie:
+                    print("\n[7b] Assure Stand (deposit)")
+                    node.go2_stand_up()
+                    node.ensure_enable(force=True)
+                    node.spin_sleep(0.3)
+
+            # 8) Déposer : d'abord AU-DESSUS du panier, swing J0, puis plongée PLACE2
             print(
-                "\n[1b] J0 cam prior=(%.2f, %.2f) → %.1f°"
-                % (prior_xy[0], prior_xy[1], bas1[0])
+                "\n[8a] Au-dessus panier : J1 → %.1f · J2 → %.1f"
+                % (PLACE_OVER_J1, PLACE_OVER_J2)
             )
-            validate_pose("bas1_cam", bas1)
-            validate_pose("bas2_cam", bas2)
-        else:
-            print("\n[1b] pas de prior cam → J0 défaut %.1f" % bas1[0])
-
-        # 2) Ouvrir pince au max AVANT de descendre
-        print("\n[2] Ouvrir pince au max")
-        print("  →", node.open_gripper_max(target=GRIPPER_OPEN))
-
-        # 3) Descente step1 puis step2 — staged car J1 fait ~180° depuis HOME.
-        print("\n[3a] Baisser bras (step1, staged) J0=%.1f" % bas1[0])
-        node.move_to_staged(
-            "bas1", bas1, max_step=MOVE_MAX_STEP, max_tries=8, must_arrive=True
-        )
-        print("\n[3b] Baisser bras (step2 / grab) J0=%.1f" % bas2[0])
-        node.move_to_staged(
-            "bas_ouvert",
-            bas2,
-            max_step=MOVE_MAX_STEP,
-            max_tries=8,
-            must_arrive=True,
-        )
-
-        # 4) Attendre avant de pincer — uniquement une fois en position
-        print("\n[4] Attente avant pince (%.1fs)" % WAIT_BEFORE_GRIP)
-        node.spin_sleep(WAIT_BEFORE_GRIP)
-
-        # 5) Pincer (bras figé). Si J6 ne va pas à CLOSE → objet saisi, on garde.
-        print("\n[5] Fermer pince")
-        result = node.close_gripper_detect_grasp(
-            target=GRIPPER_CLOSE, pulses=4
-        )
-        print("  →", result)
-        # Laisse le bridge finir la file avant la remonte (évite mouvements après coup)
-        print("  pause bus 2s")
-        node.spin_sleep(2.0)
-
-        # 6) Remonter : 1× J1 → 35°, reste figé (évite allers-retours move_to/enable).
-        print("\n[6] Remonter le bras (J1 only)")
-        node.remonte_j1_only(j1_target=REMONTE_J1, hold6=node.gripper_hold_deg)
-        node.spin_sleep(1.0)
-
-        # 7) Remonter le chien — bras reste en couple
-        if lie:
-            print("\n[7] Remonter le chien (bras tenu)")
-            node.go2_stand_up()
-            node.ensure_enable(force=True)
+            node.raise_over_basket(
+                j1=PLACE_OVER_J1, j2=PLACE_OVER_J2, hold6=node.gripper_hold_deg
+            )
+            node.spin_sleep(0.3)
+            print(
+                "\n[8b] Swing J0 → %.1f (hauteur tenue J1=%.1f J2=%.1f)"
+                % (PLACE_J0, PLACE_OVER_J1, PLACE_OVER_J2)
+            )
+            node.move_j0_only(
+                PLACE_J0,
+                hold6=node.gripper_hold_deg,
+                j1_hold=PLACE_OVER_J1,
+                j2_hold=PLACE_OVER_J2,
+            )
+            print("\n[8c] Plongée place2 (dépose)")
+            place2 = list(PLACE2)
+            if node.gripper_hold_deg is not None:
+                place2[6] = clamp_angle(6, node.gripper_hold_deg)
+            node.move_to_staged(
+                "place2",
+                place2,
+                max_step=MOVE_MAX_STEP,
+                max_tries=8,
+                must_arrive=True,
+                prefer_up=False,  # plongée : autoriser J1/J2 à descendre depuis OVER
+            )
+            print("\n[8d] Ouvrir pince (lâcher)")
+            node.gripper_hold_deg = None
+            print("  →", node.open_gripper_max(target=GRIPPER_OPEN))
             node.spin_sleep(0.5)
 
-        # 8) Déposer : d'abord AU-DESSUS du panier, swing J0, puis plongée PLACE2
-        print(
-            "\n[8a] Au-dessus panier : J1 → %.1f · J2 → %.1f"
-            % (PLACE_OVER_J1, PLACE_OVER_J2)
-        )
-        node.raise_over_basket(
-            j1=PLACE_OVER_J1, j2=PLACE_OVER_J2, hold6=node.gripper_hold_deg
-        )
-        node.spin_sleep(0.3)
-        print(
-            "\n[8b] Swing J0 → %.1f (hauteur tenue J1=%.1f J2=%.1f)"
-            % (PLACE_J0, PLACE_OVER_J1, PLACE_OVER_J2)
-        )
-        node.move_j0_only(
-            PLACE_J0,
-            hold6=node.gripper_hold_deg,
-            j1_hold=PLACE_OVER_J1,
-            j2_hold=PLACE_OVER_J2,
-        )
-        print("\n[8c] Plongée place2 (dépose)")
-        place2 = list(PLACE2)
-        if node.gripper_hold_deg is not None:
-            place2[6] = clamp_angle(6, node.gripper_hold_deg)
-        node.move_to_staged(
-            "place2",
-            place2,
-            max_step=MOVE_MAX_STEP,
-            max_tries=8,
-            must_arrive=True,
-            prefer_up=False,  # plongée : autoriser J1/J2 à descendre depuis OVER
-        )
-        print("\n[8d] Ouvrir pince (lâcher)")
-        node.gripper_hold_deg = None
-        print("  →", node.open_gripper_max(target=GRIPPER_OPEN))
-        node.spin_sleep(0.5)
+            # 9) Reset HOME — lever J1 d’abord pour ne pas cogner le lidar
+            print("\n[9a] Clear lidar : J1 → %.1f" % RESET_J1_CLEAR)
+            node.remonte_j1_only(j1_target=RESET_J1_CLEAR, hold6=None)
+            node.spin_sleep(0.3)
+            print("\n[9b] Reset HOME")
+            node.move_to_staged(
+                "home",
+                POSES["home"],
+                max_step=MOVE_MAX_STEP,
+                max_tries=10,
+                must_arrive=False,
+                prefer_up=True,
+            )
+            node.spin_sleep(0.5)
 
-        # 9) Reset HOME — lever J1 d’abord pour ne pas cogner le lidar
-        print("\n[9a] Clear lidar : J1 → %.1f" % RESET_J1_CLEAR)
-        node.remonte_j1_only(j1_target=RESET_J1_CLEAR, hold6=None)
-        node.spin_sleep(0.3)
-        print("\n[9b] Reset HOME")
-        node.move_to_staged(
-            "home",
-            POSES["home"],
-            max_step=MOVE_MAX_STEP,
-            max_tries=10,
-            must_arrive=False,
-            prefer_up=True,
-        )
-        node.spin_sleep(0.5)
-
-        print("\n===== SEQUENCE TERMINEE (dépose + HOME, bras en couple) =====\n")
+            print("\n===== SEQUENCE TERMINEE (dépose + HOME, bras en couple) =====\n")
 
     except KeyboardInterrupt:
         print("\nARRET")
     except Exception as exc:
         print("\nSEQUENCE ARRETEE :", exc)
         try:
-            if lie and arm and not args.lie_only:
+            if lie and arm and not args.lie_only and args.phase != "deposit":
                 node.go2_stand_up()
         except Exception:
             pass

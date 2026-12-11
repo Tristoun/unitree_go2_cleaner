@@ -16,7 +16,7 @@ class RobotUdpBridge(Node):
         super().__init__('robot_udp_bridge')
 
         # Remplacer par l'adresse IPv4 du PC Linux.
-        self.declare_parameter('pc_ip', '10.31.59.183')
+        self.declare_parameter('pc_ip', '10.42.0.199')
         self.declare_parameter('udp_port', 5005)
 
         # Remplacer par les topics réellement présents sur le Go2.

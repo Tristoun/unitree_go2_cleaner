@@ -33,7 +33,7 @@ def generate_launch_description():
             name="go2_camera_bridge",
             output="screen",
             parameters=[{
-                "pc_ip": "10.31.59.183",
+                "pc_ip": "10.42.0.199",
                 "udp_port": 5007,
                 "depth_udp_port": 5008,
                 "depth_raw_port": 5009,

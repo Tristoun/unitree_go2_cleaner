@@ -90,7 +90,7 @@ class ObstacleNode(Node):
         self.front_y = float(p("front_y_half", 0.30).value)
         self.block_dist = float(p("block_clearance", 0.90).value)
 
-        self.pc_ip = str(p("pc_ip", "10.31.59.183").value)
+        self.pc_ip = str(p("pc_ip", "10.42.0.199").value)
         self.udp_port = int(p("udp_port", 5012).value)
         self.udp_port_ui = int(p("udp_port_ui", 5013).value)
         self.udp_max = int(p("udp_max_obstacles", 200).value)

@@ -232,6 +232,7 @@ class PathFollower(Node):
         self._stuck_wait = False  # 2 esquives ratées → attendre sans reboucler
         self._pick_busy = False
         self._pick_hold_logged = False
+        self._estop_latched = False  # GUI estop → figé jusqu'à nouveau path / stand
 
         self._udp_lock = threading.Lock()
         self._udp_pending = None
@@ -304,6 +305,7 @@ class PathFollower(Node):
                 pass
 
     def start_stand_sequence(self):
+        self._estop_latched = False
         self.clear_path("canceled")
         self.enabled = False
         self.was_moving = False
@@ -765,8 +767,10 @@ class PathFollower(Node):
         self.load_path(data)
 
     def emergency_stop(self):
-        """GUI / UDP : coupe path + Move immédiatement."""
+        """GUI / UDP : coupe path, stop, chien accroupi, reste figé."""
+        self._estop_latched = True
         self.clear_path("estop")
+        self.enabled = False
         self._teleop_override = False
         self.vx = self.vy = self.vz = 0.0
         self._avoid_phase = None
@@ -777,8 +781,13 @@ class PathFollower(Node):
             pass
         self.was_moving = False
         self._emit_cmd_vel(0.0, 0.0, 0.0)
+        # Accroupi (sit) — ne plus bouger jusqu'à nouveau path / stand
+        try:
+            self.send("sit")
+        except Exception:
+            pass
         self.set_status("estop")
-        self.get_logger().warn("ESTOP — path cleared, stop_move")
+        self.get_logger().warn("ESTOP — path cleared, sit, latched")
 
     def _teleop_udp_loop(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -843,6 +852,8 @@ class PathFollower(Node):
         if len(raw) < 2:
             self.get_logger().warn("path trop court (%d poses)" % len(raw))
             return
+        # Nouveau path = reprise après estop
+        self._estop_latched = False
 
         frame = str(data.get("frame_id") or "map")
         seq = int(data.get("seq") or 0)
@@ -1050,6 +1061,19 @@ class PathFollower(Node):
         self._drain_udp_path()
         self._drain_udp_teleop()
         now = time.monotonic()
+
+        # ESTOP latched : zéro Move, ignore teleop / path résiduel
+        if self._estop_latched:
+            if self.was_moving:
+                try:
+                    self.send("stop_move")
+                except Exception:
+                    pass
+                self.was_moving = False
+            self._emit_cmd_vel(0.0, 0.0, 0.0)
+            self._teleop_override = False
+            self.vx = self.vy = self.vz = 0.0
+            return
 
         if self.seq_idx < len(self.sequence):
             name, duration = self.sequence[self.seq_idx]

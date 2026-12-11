@@ -26,7 +26,7 @@ class CameraBridge(Node):
     def __init__(self):
         super().__init__("go2_camera_bridge")
         p = self.declare_parameter
-        self.pc_ip = str(p("pc_ip", "10.31.59.183").value)
+        self.pc_ip = str(p("pc_ip", "10.42.0.199").value)
         self.udp_port = int(p("udp_port", 5007).value)
         self.depth_udp_port = int(p("depth_udp_port", 5008).value)
         self.depth_raw_port = int(p("depth_raw_port", 5009).value)

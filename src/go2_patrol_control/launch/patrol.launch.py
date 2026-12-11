@@ -35,7 +35,7 @@ def generate_launch_description():
             output="screen",
             parameters=[{
                 "path_udp_port": 5006,
-                "gui_host": "10.31.59.183",
+                "gui_host": "10.42.0.199",
                 "gui_udp_port": 5005,
                 "odom_topic": "/utlidar/robot_odom",
                 "auto_stand": True,

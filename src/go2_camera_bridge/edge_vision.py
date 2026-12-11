@@ -31,7 +31,7 @@ class EdgeVision(Node):
     def __init__(self):
         super().__init__("go2_edge_vision")
         p = self.declare_parameter
-        self.pc_ip = str(p("pc_ip", "10.31.59.183").value)
+        self.pc_ip = str(p("pc_ip", "10.42.0.199").value)
         self.udp_port = int(p("udp_port", 5007).value)
         self.dets_udp_port = int(p("dets_udp_port", 5016).value)
         self.width = int(p("width", 640).value)

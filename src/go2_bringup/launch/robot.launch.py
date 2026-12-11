@@ -85,7 +85,7 @@ def generate_launch_description():
             name="go2_camera_bridge",
             output="screen",
             parameters=[{
-                "pc_ip": "10.31.59.183",
+                "pc_ip": "10.42.0.199",
                 "udp_port": 5007,
                 "depth_udp_port": 5008,
                 "depth_raw_port": 5009,
@@ -111,7 +111,7 @@ def generate_launch_description():
             name="go2_edge_vision",
             output="screen",
             parameters=[{
-                "pc_ip": "10.31.59.183",
+                "pc_ip": "10.42.0.199",
                 "udp_port": 5007,
                 "dets_udp_port": 5016,
                 "width": 640,
@@ -205,7 +205,7 @@ def generate_launch_description():
                 "cloud_stride": 2,     # process 1 cloud / 2 (~5 Hz obst)
                 "udp_max_obstacles": 200,
                 # UDP → lidar_dog (host), pas de DDS Foxy↔Jazzy
-                "pc_ip": "10.31.59.183",
+                "pc_ip": "10.42.0.199",
                 "udp_port": 5012,      # go2_perception / Foxglove
                 "udp_port_ui": 5013,   # lidar_viewer Qt
             }],
@@ -220,7 +220,7 @@ def generate_launch_description():
             output="screen",
             parameters=[{
                 "path_udp_port": 5006,
-                "gui_host": "10.31.59.183",
+                "gui_host": "10.42.0.199",
                 "gui_udp_port": 5005,
                 "cmd_vel_udp_port": 5014,
                 "teleop_udp_port": 5015,
@@ -265,7 +265,7 @@ def generate_launch_description():
             output="screen",
             parameters=[{
                 "udp_port": 5010,
-                "status_host": "10.31.59.183",
+                "status_host": "10.42.0.199",
                 "status_udp_port": 5011,
                 "gui_udp_port": 5005,
                 "cmd_vel_udp_port": 5014,
@@ -288,6 +288,14 @@ def generate_launch_description():
                 # Patrouille gère le stand ; pick reset le bras au boot
                 "auto_stand": False,
                 "reset_arm_on_start": True,
+                # Grab → recul → host vérifie → deposit ou retry (max 3) puis patrouille
+                "verify_enable": True,
+                "verify_backoff_m": 1.5,
+                "max_pick_attempts": 3,
+                "verify_timeout_sec": 12.0,
+                # Place à côté de l'objet : obstacle latéral < 0.75 m → attend autre sens
+                "side_check": True,
+                "side_clearance": 0.75,
             }],
         ),
     ])

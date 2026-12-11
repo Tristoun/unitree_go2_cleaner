@@ -30,7 +30,7 @@ from rclpy.qos import (
     ReliabilityPolicy,
     qos_profile_sensor_data,
 )
-from geometry_msgs.msg import Twist
+from geometry_msgs.msg import PoseArray, Twist
 from nav_msgs.msg import Odometry
 from std_msgs.msg import Bool, Float64MultiArray, String
 
@@ -89,7 +89,7 @@ class ApproachPick(Node):
         p = self.declare_parameter
 
         self.udp_port = int(p("udp_port", 5010).value)
-        self.status_host = str(p("status_host", "10.31.59.183").value)
+        self.status_host = str(p("status_host", "10.42.0.199").value)
         self.status_udp_port = int(p("status_udp_port", 5011).value)
         self.gui_udp_port = int(p("gui_udp_port", 5005).value)
         self.cmd_vel_udp_port = int(p("cmd_vel_udp_port", 5014).value)
@@ -142,8 +142,22 @@ class ApproachPick(Node):
                 "/home/unitree/pfe_ws/src/arm/d1_sequence_v2.py",
             ).value
         )
+        # Après grab : recul + vérif caméra host → deposit ou retry
+        self.verify_enable = bool(p("verify_enable", True).value)
+        self.verify_backoff_m = float(p("verify_backoff_m", 1.5).value)
+        self.max_pick_attempts = int(p("max_pick_attempts", 3).value)
+        # Soft-lock breaker : pas de verify_result host → abandon + patrouille
+        self.verify_timeout_sec = float(p("verify_timeout_sec", 12.0).value)
         # Pick auto seulement pendant une patrouille active (/go2/patrol_active)
         self.require_patrol = bool(p("require_patrol", True).value)
+        # Place à côté de l'objet (gauche) avant d'approcher — pas un bulle 0.75 m partout
+        self.side_check = bool(p("side_check", True).value)
+        # Largeur libre requise à gauche de l'objet pour ranger le chien
+        self.side_clearance = float(p("side_clearance", 0.75).value)
+        # Ignore cluster lidar du déchet (+ marge autour)
+        self.side_ignore_obj_r = float(p("side_ignore_obj_r", 0.55).value)
+        # Demi-largeur corps au parking (ne pas confondre avec side_clearance)
+        self.side_body_half = float(p("side_body_half", 0.35).value)
 
         self.pub = self.create_publisher(Request, "/api/sport/request", 10)
         self.status_pub = self.create_publisher(String, "/go2/pick_status", 10)
@@ -176,6 +190,7 @@ class ApproachPick(Node):
             self.on_arm_fb,
             qos_profile_sensor_data,
         )
+        self.create_subscription(PoseArray, "/go2/obstacles", self.on_obstacles, 10)
 
         self.odom = None
         self.odom_time = 0.0
@@ -184,6 +199,7 @@ class ApproachPick(Node):
         self._arm_deg = None
         self._arm_deg_time = 0.0
         self._patrol_active = False
+        self._obstacles_bl = []  # [(x,y), ...] base_link
 
         self.sequence = []
         self.seq_idx = 0
@@ -200,6 +216,11 @@ class ApproachPick(Node):
         # Objet caméra en odom → prior J0 bras après approche
         self._obj_odom = None  # (wx, wy, wz) | None
         self._obj_label = "?"
+        self._arm_phase = None  # "grab" | "deposit" | "home" | None
+        self._drive_mode = "approach"  # "approach" | "backoff"
+        self._awaiting_verify = False
+        self._awaiting_verify_t0 = 0.0
+        self._pick_attempt = 0
 
         self._udp_lock = threading.Lock()
         self._udp_pending = None
@@ -235,6 +256,12 @@ class ApproachPick(Node):
             return
         self._arm_deg = [float(x) for x in msg.data[:7]]
         self._arm_deg_time = time.monotonic()
+
+    def on_obstacles(self, msg):
+        pts = []
+        for pose in msg.poses:
+            pts.append((float(pose.position.x), float(pose.position.y)))
+        self._obstacles_bl = pts
 
     def _arm_already_home(self):
         if self._arm_deg is None:
@@ -283,9 +310,9 @@ class ApproachPick(Node):
         except (OSError, ValueError):
             pass
 
-    def _set_pick_busy(self, busy):
+    def _set_pick_busy(self, busy, force=False):
         busy = bool(busy)
-        if busy == self._pick_busy_msg:
+        if not force and busy == self._pick_busy_msg:
             return
         self._pick_busy_msg = busy
         self.busy_pub.publish(Bool(data=busy))
@@ -300,13 +327,20 @@ class ApproachPick(Node):
         self.get_logger().info("séquence mise debout…")
 
     def cancel_goal(self, status=None):
-        had = self.goal is not None or self.busy
+        had = (
+            self.goal is not None
+            or self.busy
+            or self._awaiting_verify
+        )
         self.goal = None
         self.phase = None
         self.busy = False
+        self._awaiting_verify = False
+        self._drive_mode = "approach"
+        self._validate_hold = False
         # Ne libère le hold patrouille que si le bras n'est pas en cours
         if self._arm_proc is None or self._arm_proc.poll() is not None:
-            self._set_pick_busy(False)
+            self._set_pick_busy(False, force=True)
         if had and status:
             self.set_status(status)
 
@@ -437,8 +471,75 @@ class ApproachPick(Node):
         if not self._validate_hold and not self._pick_busy_msg:
             return
         self._validate_hold = False
-        self._set_pick_busy(False)
+        self._set_pick_busy(False, force=True)
         self.set_status(status)
+
+    def _is_object_cluster(self, ox, oy, obj_xy=None):
+        """Ignore le cluster lidar du déchet cible."""
+        if obj_xy is None:
+            if self._obj_odom is None or self.odom is None:
+                return False
+            bx, by, _bz = self._obj_prior_base()
+            obj_xy = (bx, by)
+        return math.hypot(ox - obj_xy[0], oy - obj_xy[1]) <= self.side_ignore_obj_r
+
+    def _parking_side_blocked(self, bx, by, by_target):
+        """True s'il n'y a pas la place de se ranger à GAUCHE de l'objet.
+
+        Au parking (goal base) : objet ≈ (reach_x, by_target≈-0.45), chien à (0,0).
+        On ne regarde QUE le créneau objet → +Y (côté rangement), pas un
+        corridor |y|<0.75 m qui refusait tous les picks indoor.
+        """
+        if not self.side_check or not self._obstacles_bl:
+            return False, None
+        dx_b = bx - self.reach_x
+        dy_b = by - by_target
+        obj_xy = (bx, by)
+        obj_gx = self.reach_x
+        obj_gy = by_target
+        # Créneau : de l'objet vers la gauche (+Y), largeur side_clearance
+        # Le chien s'y place (centre à y=0, soit ≈ |by_target| à gauche de l'objet).
+        slot_x0 = obj_gx - 0.20
+        slot_x1 = obj_gx + 0.50
+        slot_y0 = obj_gy + 0.15  # juste à gauche de l'objet
+        slot_y1 = obj_gy + self.side_clearance
+        # Empreinte corps au parking (serrée) — mur collé au chien
+        body_x0, body_x1 = -0.15, 0.40
+        body_y0, body_y1 = -self.side_body_half, self.side_body_half
+
+        for ox, oy in self._obstacles_bl:
+            if self._is_object_cluster(ox, oy, obj_xy):
+                continue
+            gx = ox - dx_b
+            gy = oy - dy_b
+            # Toujours ignorer le voisinage objet en frame goal
+            if math.hypot(gx - obj_gx, gy - obj_gy) <= self.side_ignore_obj_r:
+                continue
+            in_slot = slot_x0 <= gx <= slot_x1 and slot_y0 <= gy <= slot_y1
+            in_body = body_x0 <= gx <= body_x1 and body_y0 <= gy <= body_y1
+            if in_slot or in_body:
+                return True, (gx, gy)
+        return False, None
+
+    def _reject_side_blocked(self, detail=""):
+        """Annule l'approche : pas la place → reprise patrouille (autre sens)."""
+        if self.was_moving:
+            self.send("stop_move")
+            self.was_moving = False
+        self._emit_cmd_vel(0.0, 0.0, 0.0)
+        self.goal = None
+        self.phase = None
+        self.busy = False
+        self._awaiting_verify = False
+        self._drive_mode = "approach"
+        self._validate_hold = False
+        # force=True : path_follower reprend même si déjà False raté
+        self._set_pick_busy(False, force=True)
+        self.enabled = True
+        msg = "rejected_side_blocked"
+        if detail:
+            msg = "%s %s" % (msg, detail)
+        self.set_status(msg)
 
     def handle_pick(self, data):
         if not isinstance(data, dict):
@@ -447,6 +548,9 @@ class ApproachPick(Node):
         if typ in ("cancel", "cancel_pick"):
             self._validate_hold = False
             self.cancel_goal("canceled")
+            return
+        if typ in ("estop", "emergency_stop"):
+            self._emergency_stop()
             return
         if typ in ("arm_reset", "home", "reset_arm"):
             self._start_home_sequence()
@@ -457,10 +561,13 @@ class ApproachPick(Node):
         if typ in ("validate_release", "release_validate"):
             self._release_validate_hold("validate_failed")
             return
+        if typ in ("verify_result", "verify"):
+            self._handle_verify_result(data)
+            return
         if typ not in ("pick", "approach_pick", "sequence"):
             self.get_logger().warn("UDP type inconnu: %s" % typ)
             return
-        if self.busy or self.goal is not None:
+        if self.busy or self.goal is not None or self._awaiting_verify:
             self.set_status("busy")
             return
         if self.require_patrol and not self._patrol_active:
@@ -498,6 +605,14 @@ class ApproachPick(Node):
             by_target = by
         else:
             by_target = self.reach_y
+        blocked, hit = self._parking_side_blocked(bx, by, by_target)
+        if blocked:
+            detail = ""
+            if hit is not None:
+                detail = "obst=(%.2f,%.2f)" % (hit[0], hit[1])
+            self._obj_odom = None
+            self._reject_side_blocked(detail)
+            return
         dx_b = bx - self.reach_x
         dy_b = by - by_target
         ox, oy, oyaw = self.odom
@@ -521,6 +636,9 @@ class ApproachPick(Node):
         # Hold patrouille AVANT tout Move (évite conflit sport)
         self._validate_hold = False  # pick prend le relais du hold validation
         self._set_pick_busy(True)
+        self._pick_attempt = 1
+        self._awaiting_verify = False
+        self._drive_mode = "approach"
         # Ré-asser balance avant Move (sinon Go2 ignore parfois la loco).
         self.send("balance_stand")
         self.goal = (gx, gy, None)
@@ -529,8 +647,8 @@ class ApproachPick(Node):
         self.busy = True
         self.set_status(
             "approaching label=%s conf=%.2f dist=%.2f obj_base=(%.2f,%.2f) "
-            "y_target=%.2f delta=(%.2f,%.2f)"
-            % (label, conf, dist, bx, by, by_target, dx_b, dy_b)
+            "y_target=%.2f delta=(%.2f,%.2f) attempt=%d"
+            % (label, conf, dist, bx, by, by_target, dx_b, dy_b, self._pick_attempt)
         )
 
     def odom_is_fresh(self, now):
@@ -601,13 +719,43 @@ class ApproachPick(Node):
         if self.was_moving:
             self.send("stop_move")
             self.was_moving = False
+        if self._drive_mode == "backoff":
+            self._drive_mode = "approach"
+            self.busy = True
+            self.enabled = True
+            self._awaiting_verify = True
+            self._awaiting_verify_t0 = time.monotonic()
+            self._set_pick_busy(True)
+            self.set_status("verify_ready")
+            return
         self.set_status("approach_done")
         if self.run_sequence:
+            self._start_grab_sequence()
+        else:
+            self.busy = False
+            self.set_status("idle")
+
+    def _grab_extra_args(self):
+        bx, by, bz = self._obj_prior_base()
+        self.get_logger().info(
+            "cam prior base=(%.2f, %.2f, %.2f) label=%s attempt=%d"
+            % (bx, by, bz, self._obj_label, self._pick_attempt)
+        )
+        return [
+            "--phase",
+            "grab",
+            "--prior-x",
+            "%.3f" % bx,
+            "--prior-y",
+            "%.3f" % by,
+            "--prior-z",
+            "%.3f" % bz,
+        ]
+
+    def _start_grab_sequence(self):
+        if not self.verify_enable:
+            # Legacy: full grab+deposit in one shot
             bx, by, bz = self._obj_prior_base()
-            self.get_logger().info(
-                "cam prior base=(%.2f, %.2f, %.2f) label=%s"
-                % (bx, by, bz, self._obj_label)
-            )
             self._start_arm_sequence(
                 extra_args=[
                     "--prior-x",
@@ -616,19 +764,192 @@ class ApproachPick(Node):
                     "%.3f" % by,
                     "--prior-z",
                     "%.3f" % bz,
-                ]
+                ],
+                status="sequence_start",
+                arm_phase="full",
             )
-        else:
-            self.busy = False
-            self.set_status("idle")
+            return
+        self._start_arm_sequence(
+            extra_args=self._grab_extra_args(),
+            status="sequence_grab_start",
+            arm_phase="grab",
+        )
 
-    def _start_arm_sequence(self, extra_args=None, status="sequence_start"):
+    def _start_deposit_sequence(self):
+        self._start_arm_sequence(
+            extra_args=["--phase", "deposit", "--no-lie"],
+            status="sequence_deposit_start",
+            arm_phase="deposit",
+        )
+
+    def _start_backoff(self):
+        """Recule verify_backoff_m en base -X puis status=verify_ready."""
+        if self.odom is None:
+            self.set_status("verify_no_odom")
+            self._awaiting_verify = True
+            self._awaiting_verify_t0 = time.monotonic()
+            self.set_status("verify_ready")
+            return
+        ox, oy, oyaw = self.odom
+        c, s = math.cos(oyaw), math.sin(oyaw)
+        back = -abs(self.verify_backoff_m)
+        gx = ox + c * back
+        gy = oy + s * back
+        self.send("balance_stand")
+        self._drive_mode = "backoff"
+        self.goal = (gx, gy, None)
+        self.phase = "drive"
+        self.goal_start = time.monotonic()
+        self.busy = True
+        self.enabled = True
+        self._set_pick_busy(True)
+        self.set_status(
+            "verify_backoff %.2fm attempt=%d"
+            % (self.verify_backoff_m, self._pick_attempt)
+        )
+
+    def _retry_approach_from_memory(self):
+        """2ᵉ tentative : re-approche l'objet mémorisé en odom puis grab."""
+        if self._obj_odom is None or self.odom is None:
+            self.set_status("verify_retry_no_pose")
+            self._fail_pick()
+            return
+        self._pick_attempt += 1
+        wx, wy, wz = self._obj_odom
+        ox, oy, oyaw = self.odom
+        c, s = math.cos(oyaw), math.sin(oyaw)
+        dx, dy = wx - ox, wy - oy
+        bx = c * dx + s * dy
+        by = -s * dx + c * dy
+        if by <= self.reach_y_min:
+            by_target = by
+        else:
+            by_target = self.reach_y
+        blocked, hit = self._parking_side_blocked(bx, by, by_target)
+        if blocked:
+            detail = "retry"
+            if hit is not None:
+                detail = "retry obst=(%.2f,%.2f)" % (hit[0], hit[1])
+            self._reject_side_blocked(detail)
+            return
+        dx_b = bx - self.reach_x
+        dy_b = by - by_target
+        gx = ox + c * dx_b - s * dy_b
+        gy = oy + s * dx_b + c * dy_b
+        self._awaiting_verify = False
+        self._drive_mode = "approach"
+        self.send("balance_stand")
+        self.goal = (gx, gy, None)
+        self.phase = "drive"
+        self.goal_start = time.monotonic()
+        self.busy = True
+        self.enabled = True
+        self._set_pick_busy(True)
+        self.set_status(
+            "approaching_retry attempt=%d dist=%.2f"
+            % (self._pick_attempt, math.hypot(gx - ox, gy - oy))
+        )
+
+    def _kill_arm_proc(self):
+        proc = self._arm_proc
+        if proc is None:
+            return
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        self._arm_proc = None
+        self._arm_phase = None
+
+    def _emergency_stop(self):
+        """GUI estop : stop pick, reset bras HOME, figé (sit géré path_follower)."""
+        self._kill_arm_proc()
+        self._awaiting_verify = False
+        self._awaiting_verify_t0 = 0.0
+        self._validate_hold = False
+        self.goal = None
+        self.phase = None
+        self.busy = False
+        self.enabled = False
+        if self.was_moving:
+            try:
+                self.send("stop_move")
+            except Exception:
+                pass
+            self.was_moving = False
+        self._emit_cmd_vel(0.0, 0.0, 0.0)
+        self._set_pick_busy(False, force=True)
+        self.set_status("estop")
+        try:
+            self._start_home_sequence()
+        except Exception:
+            pass
+
+    def _fail_pick(self, status="pick_failed"):
+        self._awaiting_verify = False
+        self._awaiting_verify_t0 = 0.0
+        self.busy = False
+        self.enabled = True
+        self._set_pick_busy(False, force=True)
+        self.set_status(status)
+        # Bras HOME sans lâcher forcé — dépose échouée côté CSV host
+        try:
+            self._start_home_sequence()
+        except Exception:
+            pass
+
+    def _poll_verify_watchdog(self, now):
+        """Si le host ne répond pas (UDP/IP), ne pas rester soft-lock pick_busy."""
+        if not self._awaiting_verify:
+            return
+        if self.verify_timeout_sec <= 0.0:
+            return
+        t0 = self._awaiting_verify_t0 or now
+        if (now - t0) < self.verify_timeout_sec:
+            return
+        self.get_logger().warn(
+            "verify_timeout %.1fs — abandon observation, reprise patrouille"
+            % self.verify_timeout_sec
+        )
+        self._fail_pick("verify_timeout")
+
+    def _handle_verify_result(self, data):
+        if not self._awaiting_verify:
+            self.get_logger().warn("verify_result ignoré (pas en attente)")
+            return
+        result = str(data.get("result") or "").lower()
+        self._awaiting_verify = False
+        self._awaiting_verify_t0 = 0.0
+        if result in ("ok", "success", "gone"):
+            self.set_status("verify_ok — deposit")
+            self._start_deposit_sequence()
+        elif result in ("retry", "still_there"):
+            if self._pick_attempt >= self.max_pick_attempts:
+                self.set_status("verify_fail_max_attempts")
+                self._fail_pick("pick_failed")
+            else:
+                self.set_status("verify_retry")
+                self._retry_approach_from_memory()
+        else:
+            self.set_status("verify_fail")
+            self._fail_pick("pick_failed")
+
+    def _start_arm_sequence(self, extra_args=None, status="sequence_start", arm_phase="grab"):
         script = self.sequence_script
         if not os.path.isfile(script):
             self.set_status("sequence_missing %s" % script)
             self.busy = False
             self._set_pick_busy(False)
             return
+        self._arm_phase = arm_phase
         self._set_pick_busy(True)
         self.set_status(status)
         self.enabled = False  # freeze Move while arm runs
@@ -643,20 +964,20 @@ class ApproachPick(Node):
             self.busy = False
             self.enabled = True
             self._set_pick_busy(False)
+            self._arm_phase = None
             return
-        # Poll from timer — dépose+HOME inclus dans d1_sequence_v2
         self._arm_deadline = time.monotonic() + 300.0
 
     def _start_home_sequence(self):
         """Annule l'approche et ramène le bras à la pose départ (skip si déjà HOME)."""
         if self._arm_proc is not None and self._arm_proc.poll() is None:
+            # Pendant estop on a déjà kill ; sinon attendre
             self.set_status("busy_arm")
             return
         if self._arm_already_home():
             self.set_status("arm_already_home — skip reset")
             self.busy = False
-            self.enabled = True
-            self._set_pick_busy(False)
+            self._set_pick_busy(False, force=True)
             return
         self.cancel_goal("canceled_for_home")
         if self.was_moving:
@@ -664,7 +985,9 @@ class ApproachPick(Node):
             self.was_moving = False
         self.busy = True
         self._start_arm_sequence(
-            extra_args=["--home"], status="arm_reset_start"
+            extra_args=["--home"],
+            status="arm_reset_start",
+            arm_phase="home",
         )
 
     def _poll_arm(self, now):
@@ -682,18 +1005,34 @@ class ApproachPick(Node):
                 self._set_pick_busy(False)
             return
         self._arm_proc = None
+        phase = self._arm_phase
+        self._arm_phase = None
+        if ret != 0:
+            self.busy = False
+            self.enabled = True
+            self._set_pick_busy(False)
+            self.set_status("sequence_exit %d" % ret)
+            return
+        if phase == "grab" and self.verify_enable:
+            self.set_status("grab_done")
+            self._start_backoff()
+            return
+        if phase == "deposit" or phase == "full" or not self.verify_enable:
+            self.busy = False
+            self.enabled = True
+            self._set_pick_busy(False)
+            self.set_status("sequence_done")
+            return
         self.busy = False
         self.enabled = True
         self._set_pick_busy(False)
-        if ret == 0:
-            self.set_status("sequence_done")
-        else:
-            self.set_status("sequence_exit %d" % ret)
+        self.set_status("sequence_done")
 
     def tick(self):
         self._drain_udp()
         now = time.monotonic()
         self._poll_arm(now)
+        self._poll_verify_watchdog(now)
 
         # Boot : skip reset seulement si FB dit déjà HOME ; sinon reset (même sans FB)
         if getattr(self, "_pending_boot_home", False):
