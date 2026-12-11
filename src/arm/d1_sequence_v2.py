@@ -793,8 +793,19 @@ def main():
                 node.spin_sleep(0.5)
 
             if args.phase == "grab":
+                # Avant recul/vérif : remonter comme pour le panier (bras hors champ)
                 print(
-                    "\n===== GRAB OK (debout, pince tenue) — vérif caméra côté host =====\n"
+                    "\n[7c] Au-dessus panier (avant vérif) J1=%.1f J2=%.1f"
+                    % (PLACE_OVER_J1, PLACE_OVER_J2)
+                )
+                node.raise_over_basket(
+                    j1=PLACE_OVER_J1,
+                    j2=PLACE_OVER_J2,
+                    hold6=node.gripper_hold_deg,
+                )
+                node.spin_sleep(0.3)
+                print(
+                    "\n===== GRAB OK (debout, bras au-dessus panier) — vérif caméra =====\n"
                 )
                 return
 

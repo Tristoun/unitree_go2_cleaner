@@ -145,7 +145,7 @@ class ApproachPick(Node):
         # Après grab : recul + vérif caméra host → deposit ou retry
         self.verify_enable = bool(p("verify_enable", True).value)
         self.verify_backoff_m = float(p("verify_backoff_m", 1.5).value)
-        self.max_pick_attempts = int(p("max_pick_attempts", 3).value)
+        self.max_pick_attempts = int(p("max_pick_attempts", 2).value)
         # Soft-lock breaker : pas de verify_result host → abandon + patrouille
         self.verify_timeout_sec = float(p("verify_timeout_sec", 12.0).value)
         # Pick auto seulement pendant une patrouille active (/go2/patrol_active)
@@ -221,6 +221,7 @@ class ApproachPick(Node):
         self._awaiting_verify = False
         self._awaiting_verify_t0 = 0.0
         self._pick_attempt = 0
+        self._pending_retry = False  # après HOME → re-approche
 
         self._udp_lock = threading.Lock()
         self._udp_pending = None
@@ -870,7 +871,7 @@ class ApproachPick(Node):
         self._arm_phase = None
 
     def _emergency_stop(self):
-        """GUI estop : stop pick, reset bras HOME, figé (sit géré path_follower)."""
+        """GUI/link-loss estop : stop pick, reset bras HOME (couché = path_follower)."""
         self._kill_arm_proc()
         self._awaiting_verify = False
         self._awaiting_verify_t0 = 0.0
@@ -929,16 +930,22 @@ class ApproachPick(Node):
         self._awaiting_verify = False
         self._awaiting_verify_t0 = 0.0
         if result in ("ok", "success", "gone"):
+            # Objet disparu → deposit inchangé (bras déjà au-dessus panier)
+            self._pending_retry = False
             self.set_status("verify_ok — deposit")
             self._start_deposit_sequence()
         elif result in ("retry", "still_there"):
             if self._pick_attempt >= self.max_pick_attempts:
+                self._pending_retry = False
                 self.set_status("verify_fail_max_attempts")
                 self._fail_pick("pick_failed")
             else:
-                self.set_status("verify_retry")
-                self._retry_approach_from_memory()
+                # Nouvelle tentative : reset bras HOME puis re-approche
+                self._pending_retry = True
+                self.set_status("verify_retry_home")
+                self._start_home_sequence()
         else:
+            self._pending_retry = False
             self.set_status("verify_fail")
             self._fail_pick("pick_failed")
 
@@ -976,6 +983,10 @@ class ApproachPick(Node):
             return
         if self._arm_already_home():
             self.set_status("arm_already_home — skip reset")
+            if self._pending_retry:
+                self._pending_retry = False
+                self._retry_approach_from_memory()
+                return
             self.busy = False
             self._set_pick_busy(False, force=True)
             return
@@ -1000,6 +1011,7 @@ class ApproachPick(Node):
                 proc.terminate()
                 self.set_status("sequence_timeout")
                 self._arm_proc = None
+                self._pending_retry = False
                 self.busy = False
                 self.enabled = True
                 self._set_pick_busy(False)
@@ -1008,14 +1020,21 @@ class ApproachPick(Node):
         phase = self._arm_phase
         self._arm_phase = None
         if ret != 0:
+            self._pending_retry = False
             self.busy = False
             self.enabled = True
             self._set_pick_busy(False)
             self.set_status("sequence_exit %d" % ret)
             return
         if phase == "grab" and self.verify_enable:
+            # Bras déjà raised over basket dans d1 grab → recul + vérif
             self.set_status("grab_done")
             self._start_backoff()
+            return
+        if phase == "home" and self._pending_retry:
+            self._pending_retry = False
+            self.set_status("verify_retry_after_home")
+            self._retry_approach_from_memory()
             return
         if phase == "deposit" or phase == "full" or not self.verify_enable:
             self.busy = False

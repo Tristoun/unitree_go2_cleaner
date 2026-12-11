@@ -253,6 +253,10 @@ def generate_launch_description():
                 "avoid_side_max_sec": 4.5,
                 "avoid_fwd_sec": 1.5,
                 "avoid_max_attempts": 2,
+                # Perte de lien PC (plus de heartbeat GUI) → StandDown + reset bras
+                "pc_watchdog": True,
+                "pc_watchdog_sec": 3.0,
+                "pick_udp_port": 5010,
             }],
         ),
 
@@ -288,10 +292,10 @@ def generate_launch_description():
                 # Patrouille gère le stand ; pick reset le bras au boot
                 "auto_stand": False,
                 "reset_arm_on_start": True,
-                # Grab → recul → host vérifie → deposit ou retry (max 3) puis patrouille
+                # Grab → raise panier → recul → vérif → deposit | HOME+retry (max 2)
                 "verify_enable": True,
                 "verify_backoff_m": 1.5,
-                "max_pick_attempts": 3,
+                "max_pick_attempts": 2,
                 "verify_timeout_sec": 12.0,
                 # Place à côté de l'objet : obstacle latéral < 0.75 m → attend autre sens
                 "side_check": True,

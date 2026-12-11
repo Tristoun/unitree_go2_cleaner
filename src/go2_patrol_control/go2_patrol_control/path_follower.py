@@ -233,6 +233,12 @@ class PathFollower(Node):
         self._pick_busy = False
         self._pick_hold_logged = False
         self._estop_latched = False  # GUI estop → figé jusqu'à nouveau path / stand
+        # Watchdog lien PC : plus de heartbeat/path UDP → estop couché
+        self.pc_watchdog = bool(p("pc_watchdog", True).value)
+        self.pc_watchdog_sec = float(p("pc_watchdog_sec", 3.0).value)
+        self._pc_seen = False
+        self._pc_last_udp = 0.0
+        self.pick_udp_port = int(p("pick_udp_port", 5010).value)
 
         self._udp_lock = threading.Lock()
         self._udp_pending = None
@@ -744,11 +750,22 @@ class PathFollower(Node):
             except (UnicodeDecodeError, ValueError) as exc:
                 self.get_logger().warn("UDP path invalide de %s : %s" % (addr, exc))
                 continue
+            typ = str(payload.get("type") or "").lower()
             with self._udp_lock:
-                self._udp_pending = payload
-            self.get_logger().info(
-                "UDP path reçu de %s (%d octets)" % (addr[0], len(data))
-            )
+                # Watchdog armé seulement par heartbeat GUI (évite false estop
+                # si l'ancien GUI n'envoie qu'un path une fois).
+                if typ in ("heartbeat", "hb", "ping"):
+                    self._pc_seen = True
+                    self._pc_last_udp = time.monotonic()
+                else:
+                    # Tout paquet PC rafraîchit le timer si déjà armé
+                    if self._pc_seen:
+                        self._pc_last_udp = time.monotonic()
+                    self._udp_pending = payload
+            if typ not in ("heartbeat", "hb", "ping"):
+                self.get_logger().info(
+                    "UDP path reçu de %s (%d octets)" % (addr[0], len(data))
+                )
         try:
             sock.close()
         except OSError:
@@ -761,13 +778,30 @@ class PathFollower(Node):
         if data is None:
             return
         typ = str(data.get("type") or "").lower()
+        if typ in ("heartbeat", "hb", "ping"):
+            return
         if typ in ("estop", "emergency_stop", "stop", "cancel"):
-            self.emergency_stop()
+            self.emergency_stop(reason="estop")
             return
         self.load_path(data)
 
-    def emergency_stop(self):
-        """GUI / UDP : coupe path, stop, chien accroupi, reste figé."""
+    def _notify_pick_estop(self):
+        """Reset bras via approach_pick local (:5010)."""
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            payload = json.dumps(
+                {"type": "estop"}, separators=(",", ":")
+            ).encode("utf-8")
+            sock.sendto(payload, ("127.0.0.1", self.pick_udp_port))
+            sock.close()
+        except OSError:
+            pass
+
+    def emergency_stop(self, reason="estop"):
+        """GUI / UDP / link-loss : stop, couché (StandDown), reset bras, figé."""
+        if self._estop_latched and reason != "estop":
+            # déjà figé (ex. link_lost répété)
+            return
         self._estop_latched = True
         self.clear_path("estop")
         self.enabled = False
@@ -781,13 +815,30 @@ class PathFollower(Node):
             pass
         self.was_moving = False
         self._emit_cmd_vel(0.0, 0.0, 0.0)
-        # Accroupi (sit) — ne plus bouger jusqu'à nouveau path / stand
+        # Couché comme en début de pick (StandDown), pas sit
         try:
-            self.send("sit")
+            self.send("stand_down")
         except Exception:
             pass
-        self.set_status("estop")
-        self.get_logger().warn("ESTOP — path cleared, sit, latched")
+        self._notify_pick_estop()
+        self.set_status("estop" if reason == "estop" else "estop_%s" % reason)
+        self.get_logger().warn(
+            "ESTOP(%s) — path cleared, stand_down, pick reset, latched" % reason
+        )
+
+    def _poll_pc_watchdog(self, now):
+        if not self.pc_watchdog or self._estop_latched:
+            return
+        if not self._pc_seen:
+            return
+        if self.pc_watchdog_sec <= 0.0:
+            return
+        age = now - self._pc_last_udp
+        if age >= self.pc_watchdog_sec:
+            self.get_logger().warn(
+                "PC link lost (%.1fs sans UDP) → ESTOP stand_down" % age
+            )
+            self.emergency_stop(reason="link_lost")
 
     def _teleop_udp_loop(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -1061,6 +1112,7 @@ class PathFollower(Node):
         self._drain_udp_path()
         self._drain_udp_teleop()
         now = time.monotonic()
+        self._poll_pc_watchdog(now)
 
         # ESTOP latched : zéro Move, ignore teleop / path résiduel
         if self._estop_latched:
